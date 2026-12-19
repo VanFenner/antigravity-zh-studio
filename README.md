@@ -31,7 +31,7 @@
 需要本机已安装 **Node.js >= 22**（macOS 推荐使用 Homebrew 安装：`brew install node`）。
 
 ```bash
-git clone https://github.com/fengwang-66/antigravity-zh-studio.git
+git clone https://github.com/VanFenner/antigravity-zh-studio.git
 cd antigravity-zh-studio
 
 # 1. （可选）复制默认配置模板
