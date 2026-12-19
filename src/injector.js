@@ -4,7 +4,7 @@
  */
 (function initAntigravityZhPlugin(payload) {
   const GLOBAL_KEY = '__AGY_ZH_PLUGIN__';
-  const VERSION = 18;
+  const VERSION = 20;
   const SKIP_TAGS = new Set([
     'SCRIPT',
     'STYLE',
@@ -589,13 +589,40 @@
         this.walk(document);
       },
 
-      scheduleWalk() {
-        if (this.pendingTimer) return;
+      scheduleWalk(addedNodes) {
+        if (this.locale === 'en') return;
+        if (!this.pendingRoots) this.pendingRoots = new Set();
+        if (addedNodes && addedNodes.length > 0) {
+          for (const node of addedNodes) {
+            if (!node) continue;
+            if (node.nodeType === Node.ELEMENT_NODE && shouldSkipElement(node)) continue;
+            this.pendingRoots.add(node);
+            if (this.pendingRoots.size > 80) {
+              this.pendingRoots.clear();
+              this.pendingRoots.add(document);
+              break;
+            }
+          }
+        } else {
+          this.pendingRoots.add(document);
+        }
+        if (this.pendingTimer || this.pendingRoots.size === 0) return;
         this.pendingTimer = setTimeout(() => {
           this.pendingTimer = null;
-          if (this.locale === 'en') return;
-          this.walk(document);
-        }, 80);
+          if (this.locale === 'en') {
+            this.pendingRoots.clear();
+            return;
+          }
+          const roots = Array.from(this.pendingRoots);
+          this.pendingRoots.clear();
+          if (roots.includes(document)) {
+            this.walk(document);
+            return;
+          }
+          for (const root of roots) {
+            if (root.isConnected) this.walk(root);
+          }
+        }, 140);
       },
 
       syncCustomCss() {
@@ -902,6 +929,7 @@
         this.destroyEffects();
         this.activeEffectPreset = preset;
 
+        const isContinuous = preset === 'sakura' || preset === 'meteor';
         const canvas = document.createElement('canvas');
         canvas.id = 'agy-fx-canvas';
         canvas.setAttribute('data-agy-zh-ignore', 'true');
@@ -912,23 +940,22 @@
           height: '100vh',
           pointerEvents: 'none',
           zIndex: '2147483640',
+          display: isContinuous ? 'block' : 'none',
         });
         document.body.appendChild(canvas);
 
-        const ctx = canvas.getContext('2d');
+        const ctx = canvas.getContext('2d', { alpha: true });
         if (!ctx) return;
 
         let width = window.innerWidth;
         let height = window.innerHeight;
-        let dpr = Math.min(window.devicePixelRatio || 1, 2);
-
+        // 使用 1x 逻辑像素渲染，减少 75% GPU 显存与合成填充开销
         const resize = () => {
           width = window.innerWidth;
           height = window.innerHeight;
-          dpr = Math.min(window.devicePixelRatio || 1, 2);
-          canvas.width = Math.floor(width * dpr);
-          canvas.height = Math.floor(height * dpr);
-          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          canvas.width = Math.max(1, Math.floor(width));
+          canvas.height = Math.max(1, Math.floor(height));
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
         };
         resize();
 
@@ -1072,11 +1099,13 @@
             color: STAR_COLORS[Math.floor(Math.random() * STAR_COLORS.length)],
           });
           if (stars.length > 90) stars.shift();
+          wakeLoop();
         };
 
         const onMouseDown = (e) => {
           if (e.button !== 0) return;
           spawnFirework(e.clientX, e.clientY);
+          wakeLoop();
         };
 
         window.addEventListener('resize', resize, { passive: true });
@@ -1084,12 +1113,34 @@
         window.addEventListener('mousedown', onMouseDown, { passive: true });
 
         let rafId = 0;
+        let lastFrameTs = 0;
 
-        const render = () => {
+        const hasActiveParticles = () =>
+          petals.length > 0 ||
+          meteors.length > 0 ||
+          stars.length > 0 ||
+          bursts.length > 0 ||
+          rings.length > 0;
+
+        const wakeLoop = () => {
+          if (document.hidden || rafId) return;
+          if (canvas.style.display === 'none') {
+            canvas.style.display = 'block';
+          }
+          rafId = requestAnimationFrame(render);
+        };
+
+        const render = (now) => {
           if (document.hidden) {
             rafId = 0;
             return;
           }
+          // 持续动画（樱花/流星）限制在 ~30fps，显著降低 GPU 占用
+          if (isContinuous && bursts.length === 0 && rings.length === 0 && now - lastFrameTs < 32) {
+            rafId = requestAnimationFrame(render);
+            return;
+          }
+          lastFrameTs = now;
           ctx.clearRect(0, 0, width, height);
 
           for (const p of petals) {
@@ -1149,8 +1200,6 @@
             ctx.save();
             ctx.globalAlpha = st.life * 0.85;
             ctx.fillStyle = st.color;
-            ctx.shadowColor = st.color;
-            ctx.shadowBlur = 6;
             drawFourPointStar(
               st.x,
               st.y,
@@ -1204,16 +1253,25 @@
             ctx.restore();
           }
 
+          if (!hasActiveParticles()) {
+            ctx.clearRect(0, 0, width, height);
+            canvas.style.display = 'none';
+            rafId = 0;
+            return;
+          }
+
           rafId = requestAnimationFrame(render);
         };
 
         const onVisibility = () => {
-          if (!document.hidden && !rafId) {
-            rafId = requestAnimationFrame(render);
+          if (!document.hidden && hasActiveParticles()) {
+            wakeLoop();
           }
         };
         document.addEventListener('visibilitychange', onVisibility);
-        rafId = requestAnimationFrame(render);
+        if (isContinuous) {
+          wakeLoop();
+        }
 
         this.fxCleanup = () => {
           if (rafId) cancelAnimationFrame(rafId);
@@ -3130,8 +3188,14 @@
 
       startObserver() {
         if (this.observer) return;
-        this.observer = new MutationObserver(() => {
-          this.scheduleWalk();
+        this.observer = new MutationObserver((mutations) => {
+          const added = [];
+          for (const m of mutations) {
+            if (m.addedNodes && m.addedNodes.length > 0) {
+              for (const n of m.addedNodes) added.push(n);
+            }
+          }
+          if (added.length > 0) this.scheduleWalk(added);
         });
         const target = document.body || document.documentElement;
         if (target) {

@@ -67,9 +67,9 @@ async function cmdStatus() {
   console.log(`自定义 CSS:     ${config.customCss !== false ? '开启' : '关闭'}`);
   console.log(`界面动画特效:   ${config.effects !== false ? '开启' : '关闭'}`);
   console.log(
-    `动态视频壁纸:   ${
-      config.bgVideoPath
-        ? `${config.bgVideoPath} (透明度 ${config.bgVideoOpacity ?? 0.18})`
+    `背景媒体:       ${
+      config.bgEnabled !== false && config.bgCurrentPath
+        ? `${config.bgCurrentPath} (透明度 ${Math.round((config.bgOpacity ?? 0.2) * 100)}%)`
         : '关闭'
     }`
   );
@@ -282,34 +282,37 @@ switch (cmd) {
   }
   case 'video': {
     if (!arg) {
-      console.log(`当前视频壁纸: ${loadConfig().bgVideoPath || '未设置'}（用法: node cli.mjs video <mp4路径|off>）`);
+      const cfg = loadConfig();
+      console.log(`当前背景媒体: ${cfg.bgEnabled !== false && cfg.bgCurrentPath ? cfg.bgCurrentPath : '未开启'}（用法: node cli.mjs video <图片或视频路径|off>）`);
       break;
     }
     if (arg === 'off') {
-      saveConfig({ bgVideoPath: '' });
+      saveConfig({ bgEnabled: false });
       const res = await injectOnce();
-      console.log(res.ok ? `已关闭视频壁纸（${res.injected} 个页面）。` : '已关闭视频壁纸。');
+      console.log(res.ok ? `已关闭背景媒体（${res.injected} 个页面）。` : '已关闭背景媒体。');
       break;
     }
     const resolved = path.resolve(arg);
     if (!fs.existsSync(resolved)) {
-      console.error(`视频文件不存在: ${resolved}`);
+      console.error(`媒体文件不存在: ${resolved}`);
       process.exit(1);
     }
-    saveConfig({ bgVideoPath: resolved });
+    const cfg = loadConfig();
+    const nextItems = Array.from(new Set([...(cfg.bgItems || []), resolved]));
+    saveConfig({ bgEnabled: true, bgCurrentPath: resolved, bgItems: nextItems });
     const res = await injectOnce();
-    console.log(res.ok ? `已启用视频壁纸: ${resolved}（${res.injected} 个页面）。` : `已保存视频壁纸: ${resolved}`);
+    console.log(res.ok ? `已启用背景媒体: ${resolved}（${res.injected} 个页面）。` : `已保存背景媒体: ${resolved}`);
     break;
   }
   case 'opacity': {
     const val = Number.parseFloat(arg);
-    if (Number.isNaN(val) || val < 0.02 || val > 0.8) {
-      console.error('请提供 0.02 ~ 0.8 之间的数字，例如: node cli.mjs opacity 0.22');
+    if (Number.isNaN(val) || val < 0.02 || val > 0.85) {
+      console.error('请提供 0.02 ~ 0.85 之间的数字，例如: node cli.mjs opacity 0.22');
       process.exit(1);
     }
-    saveConfig({ bgVideoOpacity: val });
+    saveConfig({ bgOpacity: val });
     const res = await injectOnce();
-    console.log(res.ok ? `已将视频透明度调整为 ${val}（${res.injected} 个页面）。` : `已保存透明度 ${val}。`);
+    console.log(res.ok ? `已将背景透明度调整为 ${Math.round(val * 100)}%（${res.injected} 个页面）。` : `已保存透明度 ${val}。`);
     break;
   }
   case 'status':
