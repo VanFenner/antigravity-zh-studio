@@ -1,0 +1,7 @@
+{
+  "_comment": "自定义补充词典（优先级高于 base.zh-CN.json），支持热更新",
+  "Agent Manager": "智能体管理器",
+  "Open Agent Manager": "打开智能体管理器",
+  "Model Selection": "模型选择",
+  "Display Language": "显示语言"
+}

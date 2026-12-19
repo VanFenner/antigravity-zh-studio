@@ -1,0 +1,5 @@
+.DS_Store
+dict/config.json
+dict/untranslated.json
+*.log
+node_modules/

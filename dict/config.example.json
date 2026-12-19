@@ -1,0 +1,22 @@
+{
+  "locale": "zh-CN",
+  "floatingToggle": true,
+  "autoRelaunchCdp": true,
+  "customCss": true,
+  "themePreset": "default",
+  "chatWidth": 960,
+  "fontSize": 14,
+  "effects": false,
+  "effectPreset": "sakura",
+  "pixelOffice": false,
+  "bgEnabled": false,
+  "bgCurrentPath": "",
+  "bgFolders": [],
+  "bgItems": [],
+  "bgOpacity": 0.2,
+  "bgBlur": 0,
+  "bgFit": "cover",
+  "mediaPort": 9223,
+  "cdpPort": 9222,
+  "pollIntervalMs": 2000
+}

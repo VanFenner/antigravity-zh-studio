@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080" preserveAspectRatio="xMidYMid slice">
+  <defs>
+    <linearGradient id="aurora" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#050b14"/>
+      <stop offset="45%" stop-color="#0a192f"/>
+      <stop offset="100%" stop-color="#071324"/>
+    </linearGradient>
+    <radialGradient id="veil1" cx="32%" cy="30%" r="55%">
+      <stop offset="0%" stop-color="#2dd4bf" stop-opacity="0.28"/>
+      <stop offset="50%" stop-color="#0ea5e9" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#050b14" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="veil2" cx="78%" cy="68%" r="50%">
+      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#050b14" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1920" height="1080" fill="url(#aurora)"/>
+  <rect width="1920" height="1080" fill="url(#veil1)"/>
+  <rect width="1920" height="1080" fill="url(#veil2)"/>
+  <g fill="#ccfbf1">
+    <circle cx="150" cy="210" r="1.5" opacity="0.8"/><circle cx="380" cy="130" r="2.0" opacity="0.9"/>
+    <circle cx="610" cy="240" r="1.2" opacity="0.65"/><circle cx="840" cy="110" r="1.6" opacity="0.85"/>
+    <circle cx="1120" cy="190" r="1.4" opacity="0.75"/><circle cx="1360" cy="95" r="1.8" opacity="0.9"/>
+    <circle cx="1610" cy="220" r="1.3" opacity="0.7"/><circle cx="1810" cy="160" r="1.7" opacity="0.85"/>
+    <circle cx="290" cy="480" r="1.3" opacity="0.6"/><circle cx="540" cy="610" r="1.9" opacity="0.85"/>
+    <circle cx="770" cy="490" r="1.4" opacity="0.7"/><circle cx="1020" cy="720" r="1.8" opacity="0.85"/>
+    <circle cx="1290" cy="560" r="1.2" opacity="0.55"/><circle cx="1530" cy="670" r="2.1" opacity="0.9"/>
+    <circle cx="1760" cy="790" r="1.5" opacity="0.75"/><circle cx="210" cy="860" r="1.7" opacity="0.8"/>
+    <circle cx="640" cy="910" r="1.4" opacity="0.7"/><circle cx="1190" cy="940" r="1.6" opacity="0.8"/>
+  </g>
+</svg>

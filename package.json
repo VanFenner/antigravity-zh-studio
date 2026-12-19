@@ -1,0 +1,13 @@
+{
+  "name": "antigravity-zh-studio",
+  "version": "1.0.0",
+  "description": "Zero-ASAR-patch Chinese localization, theme studio, media background, particle effects, Agent Ops dashboard, and Token usage analytics plugin for Google Antigravity on macOS.",
+  "type": "module",
+  "license": "GPL-3.0",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "agy-zh": "./cli.mjs"
+  }
+}

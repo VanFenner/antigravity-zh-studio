@@ -1,0 +1,30 @@
+/*
+ * Antigravity 自定义界面样式（修改保存后 2 秒内自动热更新）
+ */
+
+/* 1. 中文界面基础字体（仅设在 body 上，避免影响代码块与 KaTeX 公式字体） */
+body {
+  font-family: "Google Sans", -apple-system, BlinkMacSystemFont, "SF Pro Text",
+    "PingFang SC", "Hiragino Sans GB", sans-serif;
+}
+
+/* 2. 弹窗与下拉列表柔和入场 */
+@keyframes agyPopIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+[role="menu"],
+[role="listbox"],
+[role="dialog"],
+[data-radix-popper-content-wrapper],
+.monaco-menu-container {
+  animation: agyPopIn 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+  transform-origin: top center;
+}

@@ -1,0 +1,1061 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>AGENT OPS / DISPATCH CENTER — Antigravity Live</title>
+<style>
+  :root {
+    --bg: #05080b;
+    --panel: rgba(9, 14, 19, 0.86);
+    --line: rgba(94, 234, 212, 0.22);
+    --line-soft: rgba(148, 163, 184, 0.14);
+    --cyan: #5eead4;
+    --blue: #38bdf8;
+    --white: #e2e8f0;
+    --muted: #64748b;
+    --amber: #fbbf24;
+    --pink: #f472b6;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: var(--bg);
+    color: var(--white);
+    font-family: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+    -webkit-font-smoothing: antialiased;
+  }
+  #app {
+    position: relative;
+    width: 100vw;
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    background:
+      radial-gradient(circle at 58% 44%, rgba(45, 212, 191, 0.08), transparent 55%),
+      linear-gradient(rgba(94, 234, 212, 0.025) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(94, 234, 212, 0.025) 1px, transparent 1px);
+    background-size: 100% 100%, 36px 36px, 36px 36px;
+  }
+
+  /* 主画布区域（上部 68%） */
+  #stage-wrap {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+  }
+  #main-canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  /* 顶部左上角 KPI HUD */
+  #top-hud {
+    position: absolute;
+    top: 12px;
+    left: 16px;
+    z-index: 5;
+    pointer-events: none;
+  }
+  .ops-title {
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    color: #f8fafc;
+    text-shadow: 0 0 12px rgba(94, 234, 212, 0.45);
+  }
+  .ops-sub {
+    font-size: 10px;
+    color: var(--cyan);
+    letter-spacing: 0.12em;
+    margin-top: 2px;
+    opacity: 0.85;
+  }
+  .kpi-grid {
+    display: flex;
+    gap: 18px;
+    margin-top: 10px;
+  }
+  .kpi-item {
+    border-left: 1px solid var(--line);
+    padding-left: 8px;
+  }
+  .kpi-label {
+    font-size: 9px;
+    color: var(--muted);
+    letter-spacing: 0.08em;
+  }
+  .kpi-val {
+    font-size: 15px;
+    font-weight: 700;
+    color: #f1f5f9;
+    margin-top: 1px;
+  }
+  .kpi-val span {
+    font-size: 10px;
+    color: var(--cyan);
+    font-weight: 400;
+  }
+
+  /* 右上角控制按钮 */
+  #top-controls {
+    position: absolute;
+    top: 12px;
+    right: 16px;
+    z-index: 6;
+    display: flex;
+    gap: 8px;
+    align-items: center;
+  }
+  .hud-btn {
+    background: rgba(15, 23, 32, 0.78);
+    border: 1px solid var(--line);
+    color: var(--cyan);
+    font-family: inherit;
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    padding: 5px 10px;
+    border-radius: 4px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .hud-btn:hover {
+    background: rgba(94, 234, 212, 0.18);
+    color: #ffffff;
+  }
+  .hud-btn.active {
+    background: rgba(94, 234, 212, 0.28);
+    border-color: var(--cyan);
+    color: #ffffff;
+  }
+
+  /* Token 与配额视图 */
+  #usage-view {
+    display: none;
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 58px 24px 24px;
+    gap: 14px;
+    flex-direction: column;
+  }
+  #usage-view.open {
+    display: flex;
+  }
+  .usage-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 12px 16px;
+    border-radius: 10px;
+    background: var(--panel);
+    border: 1px solid var(--line);
+  }
+  .usage-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 12px;
+  }
+  .usage-card {
+    padding: 12px 14px;
+    border-radius: 10px;
+    background: var(--panel);
+    border: 1px solid var(--line-soft);
+  }
+  .usage-card-label {
+    font-size: 10px;
+    color: var(--muted);
+    letter-spacing: 0.08em;
+  }
+  .usage-card-val {
+    margin-top: 6px;
+    font-size: 20px;
+    font-weight: 700;
+    color: #f8fafc;
+  }
+  .usage-bar-track {
+    height: 8px;
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.16);
+    overflow: hidden;
+    margin-top: 6px;
+  }
+  .usage-bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    transition: width 0.35s ease;
+  }
+  .usage-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 11px;
+  }
+  .usage-table th, .usage-table td {
+    text-align: left;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--line-soft);
+  }
+  .usage-table th {
+    color: var(--muted);
+    font-weight: 600;
+    font-size: 10px;
+    letter-spacing: 0.06em;
+  }
+
+  /* 右下角状态浮标 */
+  #right-hud {
+    position: absolute;
+    right: 16px;
+    bottom: 12px;
+    z-index: 5;
+    text-align: right;
+    pointer-events: none;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .status-box {
+    background: rgba(6, 11, 16, 0.72);
+    border: 1px solid var(--line-soft);
+    border-right: 2px solid var(--cyan);
+    padding: 5px 10px;
+    font-size: 10px;
+    line-height: 1.45;
+  }
+  .status-box b {
+    color: var(--cyan);
+    letter-spacing: 0.08em;
+  }
+
+  /* 底部 4 栏遥测 Dock（下部 32%） */
+  #dock {
+    height: 31vh;
+    min-height: 205px;
+    max-height: 280px;
+    display: grid;
+    grid-template-columns: 1.05fr 1.05fr 1.15fr 1.05fr;
+    gap: 8px;
+    padding: 8px 12px 10px;
+    background: linear-gradient(180deg, rgba(5, 8, 11, 0.65), rgba(4, 7, 10, 0.96));
+    border-top: 1px solid var(--line);
+    z-index: 6;
+  }
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--line-soft);
+    border-top: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    overflow: hidden;
+    position: relative;
+  }
+  .panel-hdr {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 5px 9px;
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    color: var(--cyan);
+    border-bottom: 1px solid var(--line-soft);
+    background: rgba(94, 234, 212, 0.04);
+    flex-shrink: 0;
+  }
+  .panel-hdr span.meta {
+    color: var(--muted);
+    font-size: 9px;
+  }
+  .panel-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 6px 8px;
+    font-size: 10.5px;
+    line-height: 1.48;
+  }
+  .panel-body::-webkit-scrollbar { width: 4px; }
+  .panel-body::-webkit-scrollbar-thumb { background: rgba(94, 234, 212, 0.25); }
+
+  /* Panel 1: Event Feed */
+  .ev-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 0;
+    border-bottom: 1px dashed rgba(148, 163, 184, 0.08);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .ev-tag {
+    font-size: 9px;
+    font-weight: 700;
+    padding: 1px 4px;
+    border-radius: 2px;
+    flex-shrink: 0;
+  }
+  .tag-EDIT { background: rgba(56, 189, 248, 0.22); color: #7dd3fc; }
+  .tag-EXEC { background: rgba(251, 191, 36, 0.22); color: #fde68a; }
+  .tag-READ { background: rgba(167, 139, 250, 0.22); color: #ddd6fe; }
+  .tag-FETCH { background: rgba(45, 212, 191, 0.22); color: #99f6e4; }
+  .tag-AGENT { background: rgba(244, 114, 182, 0.22); color: #fbcfe8; }
+  .tag-BUILD { background: rgba(148, 163, 184, 0.22); color: #e2e8f0; }
+  .ev-text {
+    color: #cbd5e1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Panel 2: Advection Flow Canvas */
+  #flow-wrap {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+  }
+  #flow-canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+  .flow-btns {
+    position: absolute;
+    left: 8px;
+    right: 8px;
+    bottom: 6px;
+    display: flex;
+    gap: 6px;
+  }
+  .flow-btn {
+    flex: 1;
+    background: rgba(7, 13, 19, 0.85);
+    border: 1px solid var(--line);
+    color: var(--cyan);
+    font-family: inherit;
+    font-size: 9px;
+    letter-spacing: 0.1em;
+    padding: 3px 0;
+    cursor: pointer;
+  }
+  .flow-btn:hover { background: rgba(94, 234, 212, 0.2); color: #fff; }
+
+  /* Panel 3: Runtime Code */
+  .code-line {
+    display: flex;
+    gap: 8px;
+    white-space: pre;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: #cbd5e1;
+  }
+  .code-ln {
+    color: #475569;
+    user-select: none;
+    width: 22px;
+    text-align: right;
+    flex-shrink: 0;
+  }
+  .code-kw { color: #5eead4; }
+
+  /* Panel 4: 12 Agents Roster */
+  .roster-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px 10px;
+  }
+  .ag-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 10px;
+    padding: 2px 4px;
+    border-radius: 3px;
+    background: rgba(255, 255, 255, 0.02);
+  }
+  .ag-row.live {
+    background: rgba(94, 234, 212, 0.09);
+    border-left: 2px solid var(--cyan);
+  }
+  .ag-id { color: var(--muted); margin-right: 4px; }
+  .ag-st { font-size: 9px; text-transform: lowercase; }
+  .st-running, .st-writing { color: var(--cyan); }
+  .st-reading { color: var(--blue); }
+  .st-idle { color: #475569; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="stage-wrap">
+    <canvas id="main-canvas"></canvas>
+
+    <div id="top-hud">
+      <div class="ops-title">AGENT OPS / DISPATCH CENTER</div>
+      <div class="ops-sub" id="ops-sub">ANTIGRAVITY LIVE TELEMETRY · LOCAL EVENT BUS</div>
+      <div class="kpi-grid">
+        <div class="kpi-item">
+          <div class="kpi-label">STEPS TOTAL</div>
+          <div class="kpi-val" id="kpi-steps">--</div>
+        </div>
+        <div class="kpi-item">
+          <div class="kpi-label">AGENTS ACTIVE</div>
+          <div class="kpi-val" id="kpi-agents">--</div>
+        </div>
+        <div class="kpi-item">
+          <div class="kpi-label">TOOL CALLS</div>
+          <div class="kpi-val" id="kpi-tools">--</div>
+        </div>
+        <div class="kpi-item">
+          <div class="kpi-label">OUTPUT TOKENS</div>
+          <div class="kpi-val" id="kpi-tokens">--</div>
+        </div>
+        <div class="kpi-item">
+          <div class="kpi-label">PIPELINE STATE</div>
+          <div class="kpi-val" id="kpi-state">STANDBY</div>
+        </div>
+      </div>
+    </div>
+
+    <div id="top-controls">
+      <button class="hud-btn active" id="btn-tab-ops" type="button">AGENT 监控</button>
+      <button class="hud-btn" id="btn-tab-usage" type="button">TOKEN 与配额</button>
+      <button class="hud-btn active" id="btn-boost" type="button">OVERDRIVE: OFF</button>
+      <button class="hud-btn" id="btn-fs" type="button">FULLSCREEN</button>
+    </div>
+
+    <div id="right-hud">
+      <div class="status-box">
+        <b>STABILITY CHECK / DYNAMICS</b><br />
+        CFL = <span id="dyn-cfl">0.08</span> · FPS = <span id="dyn-fps">60</span> · MODEL = <span id="dyn-model">--</span>
+      </div>
+      <div class="status-box">
+        <b>WORKFLOW / TRACE STATE</b><br />
+        <span id="trace-state">Full provenance trace verified · local transcript</span>
+      </div>
+    </div>
+  </div>
+
+  <div id="usage-view">
+    <div class="usage-banner">
+      <div>
+        <div style="font-size:13px;font-weight:700;color:var(--cyan);" id="u-poetic-title">「云淡风轻 · 静水深流」</div>
+        <div style="font-size:11px;color:var(--muted);margin-top:3px;" id="u-poetic-hint">正在加载本地会话统计...</div>
+      </div>
+      <div style="font-size:10px;color:var(--muted);" id="u-scope-note">仅统计本机已保存会话日志；比例基于本地参考基准</div>
+    </div>
+
+    <div class="usage-grid">
+      <div class="usage-card">
+        <div class="usage-card-label">真实消耗 TOKENS</div>
+        <div class="usage-card-val" id="u-real-tokens">--</div>
+      </div>
+      <div class="usage-card">
+        <div class="usage-card-label">缓存命中率</div>
+        <div class="usage-card-val" style="color:var(--cyan);" id="u-cache-rate">--</div>
+      </div>
+      <div class="usage-card">
+        <div class="usage-card-label">本地会话 / 请求</div>
+        <div class="usage-card-val" id="u-sessions">--</div>
+      </div>
+      <div class="usage-card">
+        <div class="usage-card-label">主力模型</div>
+        <div class="usage-card-val" style="font-size:14px;word-break:break-all;" id="u-primary-model">--</div>
+      </div>
+    </div>
+
+    <div class="usage-card" style="display:flex;flex-direction:column;gap:10px;">
+      <div>
+        <div style="display:flex;justify-content:space-between;font-size:11px;">
+          <span>5 小时滑动窗口（参考基准 5.0M 真实消耗）</span>
+          <span id="u-5h-label">--</span>
+        </div>
+        <div class="usage-bar-track">
+          <div class="usage-bar-fill" id="u-5h-bar" style="width:0%;background:linear-gradient(90deg,#38bdf8,#5eead4);"></div>
+        </div>
+      </div>
+      <div>
+        <div style="display:flex;justify-content:space-between;font-size:11px;">
+          <span>7 天滑动窗口（参考基准 35.0M 真实消耗）</span>
+          <span id="u-7d-label">--</span>
+        </div>
+        <div class="usage-bar-track">
+          <div class="usage-bar-fill" id="u-7d-bar" style="width:0%;background:linear-gradient(90deg,#a78bfa,#38bdf8);"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="usage-card" style="overflow-x:auto;">
+      <div style="font-size:11px;font-weight:700;color:var(--cyan);margin-bottom:8px;letter-spacing:0.06em;">模型消耗明细</div>
+      <table class="usage-table">
+        <thead>
+          <tr>
+            <th>模型</th>
+            <th>请求数</th>
+            <th>总输入</th>
+            <th>缓存读取</th>
+            <th>输出</th>
+            <th>真实消耗</th>
+            <th>缓存命中率</th>
+          </tr>
+        </thead>
+        <tbody id="u-models-body"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div id="dock">
+    <section class="panel">
+      <div class="panel-hdr">
+        <span>TASK FEED / EVENT LOG</span>
+        <span class="meta" id="ev-count">0 events</span>
+      </div>
+      <div class="panel-body" id="ev-list"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-hdr">
+        <span>ADVECTION / PARTICLE SOLVER FIELD FLOW</span>
+        <span class="meta" id="flow-step">step 0</span>
+      </div>
+      <div id="flow-wrap">
+        <canvas id="flow-canvas"></canvas>
+        <div class="flow-btns">
+          <button class="flow-btn" id="btn-project" type="button">PROJECT</button>
+          <button class="flow-btn" id="btn-rerun" type="button">RERUN</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-hdr">
+        <span>WORKSPACE / RUNTIME CODE</span>
+        <span class="meta" id="code-file">runtime.log</span>
+      </div>
+      <div class="panel-body" id="code-view"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-hdr">
+        <span>12 AGENTS / DISPATCH ORCHESTRATION</span>
+        <span class="meta" id="roster-meta">0 idle</span>
+      </div>
+      <div class="panel-body">
+        <div class="roster-grid" id="roster-grid"></div>
+      </div>
+    </section>
+  </div>
+</div>
+
+<script>
+(() => {
+  const mainCanvas = document.getElementById('main-canvas');
+  const mctx = mainCanvas.getContext('2d');
+  const flowCanvas = document.getElementById('flow-canvas');
+  const fctx = flowCanvas.getContext('2d');
+
+  let W = 0, H = 0, FW = 0, FH = 0;
+  let overdrive = false;
+  let telemetry = {
+    state: 'idle',
+    label: 'STANDBY',
+    activityLevel: 0.45,
+    kpi: { totalSteps: 0, toolCallsCount: 0, activeAgents: 2, totalAgents: 12, outputTokens: 0, model: 'antigravity', updatedAgoSec: 0 },
+    sources: [
+      { id: 'SRC-01', name: 'daemon.mjs', progress: 0.9, kind: 'SYS' },
+      { id: 'SRC-02', name: 'injector.js', progress: 0.85, kind: 'SYS' },
+      { id: 'SRC-03', name: 'ops.html', progress: 0.95, kind: 'EDIT' },
+      { id: 'SRC-04', name: 'transcript.jsonl', progress: 0.78, kind: 'READ' },
+      { id: 'SRC-05', name: 'config.json', progress: 1.0, kind: 'CFG' },
+      { id: 'SRC-06', name: 'cdp-stream', progress: 0.82, kind: 'EXEC' },
+      { id: 'SRC-07', name: 'base.zh-CN.json', progress: 0.91, kind: 'READ' },
+      { id: 'SRC-08', name: 'media-bus', progress: 0.76, kind: 'NET' },
+    ],
+    events: [],
+    runtimeCode: { file: 'daemon.mjs', lines: ['// Connecting to Antigravity local telemetry...'] },
+    roster: [],
+  };
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const sr = mainCanvas.parentElement.getBoundingClientRect();
+    W = sr.width; H = sr.height;
+    mainCanvas.width = Math.floor(W * dpr);
+    mainCanvas.height = Math.floor(H * dpr);
+    mctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const fr = flowCanvas.parentElement.getBoundingClientRect();
+    FW = fr.width; FH = fr.height;
+    flowCanvas.width = Math.floor(FW * dpr);
+    flowCanvas.height = Math.floor(FH * dpr);
+    fctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // 主画布粒子：左侧轨迹粒子 + 右侧放射射线粒子
+  const leftParticles = Array.from({ length: 140 }, () => ({
+    srcIdx: Math.floor(Math.random() * 8),
+    t: Math.random(),
+    speed: 0.004 + Math.random() * 0.008,
+    arcSlot: Math.random(),
+    bright: Math.random() > 0.35,
+  }));
+
+  const rightRays = Array.from({ length: 240 }, () => ({
+    angle: (Math.random() - 0.5) * 1.15,
+    dist: Math.random(),
+    len: 22 + Math.random() * 95,
+    speed: 0.005 + Math.random() * 0.014,
+    alpha: 0.16 + Math.random() * 0.55,
+    cyan: Math.random() > 0.25,
+  }));
+
+  // 弧环内部滚动的微缩代码片段
+  const codeSnippets = [
+    'const cdp = await discoverCdpPort(9222);',
+    'stream.emit("tool_call", { status: "ACTIVE" });',
+    'pipeline.verify(patchHash, provenance);',
+    'kernel.advect(velocityField, dt * 0.08);',
+    'tokens.cacheRead += delta.inputTokens;',
+    'agent.dispatch("03 EditCode", targetFile);',
+    'matrix[i][j] = dot(grad, flux) * 0.94;',
+    'runtime.evaluate(injectorPayload);',
+    'bus.publish("telemetry/sync", snapshot);',
+    'trace.append({ step, ok: true });',
+  ];
+
+  // 底部 2D 流场粒子（Panel 2）
+  let flowStep = 0;
+  let flowBurst = 1;
+  const flowParticles = Array.from({ length: 260 }, () => ({
+    x: Math.random(),
+    y: Math.random(),
+    life: Math.random(),
+  }));
+
+  function resetFlow() {
+    flowStep = 0;
+    for (const p of flowParticles) {
+      p.x = Math.random();
+      p.y = Math.random();
+      p.life = Math.random();
+    }
+    fctx.clearRect(0, 0, FW, FH);
+  }
+
+  document.getElementById('btn-rerun').addEventListener('click', resetFlow);
+  document.getElementById('btn-project').addEventListener('click', () => {
+    flowBurst = 3.2;
+    setTimeout(() => { flowBurst = 1; }, 1200);
+  });
+
+  const btnBoost = document.getElementById('btn-boost');
+  btnBoost.addEventListener('click', () => {
+    overdrive = !overdrive;
+    btnBoost.textContent = overdrive ? 'OVERDRIVE: ON' : 'OVERDRIVE: OFF';
+    btnBoost.classList.toggle('active', overdrive);
+  });
+
+  document.getElementById('btn-fs').addEventListener('click', () => {
+    if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {});
+    else document.exitFullscreen().catch(() => {});
+  });
+
+  function updateDomPanels() {
+    const k = telemetry.kpi || {};
+    document.getElementById('kpi-steps').textContent = String(k.totalSteps ?? 0);
+    document.getElementById('kpi-agents').innerHTML = `${k.activeAgents ?? 2} <span>/ ${k.totalAgents ?? 12}</span>`;
+    document.getElementById('kpi-tools').textContent = String(k.toolCallsCount ?? 0);
+    document.getElementById('kpi-tokens').innerHTML = `${((k.outputTokens || 0) / 1000).toFixed(1)} <span>k</span>`;
+    document.getElementById('kpi-state').textContent = (telemetry.label || 'STANDBY').toUpperCase();
+    document.getElementById('dyn-model').textContent = k.model || 'gemini-4';
+
+    // Panel 1: Events
+    const evList = document.getElementById('ev-list');
+    const evs = telemetry.events || [];
+    document.getElementById('ev-count').textContent = `${evs.length} events`;
+    evList.innerHTML = evs.length
+      ? evs.slice(0, 18).map((e) =>
+          `<div class="ev-row"><span class="ev-tag tag-${e.tag || 'BUILD'}">${e.tag || 'BUILD'}</span><span class="ev-text">${escapeHtml(e.text)}</span></div>`
+        ).join('')
+      : '<div class="ev-row"><span class="ev-tag tag-BUILD">SYNC</span><span class="ev-text">Waiting for next Antigravity tool execution...</span></div>';
+
+    // Panel 3: Runtime code
+    const rc = telemetry.runtimeCode || { file: 'runtime.log', lines: [] };
+    document.getElementById('code-file').textContent = rc.file || 'runtime.log';
+    document.getElementById('code-view').innerHTML = (rc.lines || [])
+      .slice(0, 14)
+      .map((line, idx) =>
+        `<div class="code-line"><span class="code-ln">${String(idx + 1).padStart(2, '0')}</span><span>${escapeHtml(line.slice(0, 72))}</span></div>`
+      ).join('');
+
+    // Panel 4: Roster
+    const roster = telemetry.roster || [];
+    const idleCount = roster.filter((r) => r.state === 'idle').length;
+    document.getElementById('roster-meta').textContent = `${idleCount} idle`;
+    document.getElementById('roster-grid').innerHTML = roster
+      .map((r) =>
+        `<div class="ag-row ${r.state !== 'idle' ? 'live' : ''}"><span><span class="ag-id">${r.id}</span>${r.name}</span><span class="ag-st st-${r.state}">${r.state}</span></div>`
+      ).join('');
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  }
+
+  async function pollTelemetry() {
+    try {
+      const res = await fetch('/agent-telemetry', { cache: 'no-store' });
+      const data = await res.json();
+      if (data?.ok) {
+        telemetry = data;
+        updateDomPanels();
+      }
+    } catch {
+      // ignore transient error
+    }
+  }
+  pollTelemetry();
+  setInterval(pollTelemetry, 1500);
+
+  let activeOpsTab = 'ops';
+  const btnTabOps = document.getElementById('btn-tab-ops');
+  const btnTabUsage = document.getElementById('btn-tab-usage');
+  const stageWrap = document.getElementById('stage-wrap');
+  const dockEl = document.getElementById('dock');
+  const usageView = document.getElementById('usage-view');
+  const topControls = document.getElementById('top-controls');
+
+  function formatTok(n) {
+    const v = Number(n) || 0;
+    if (v >= 1e9) return (v / 1e9).toFixed(2) + ' B';
+    if (v >= 1e6) return (v / 1e6).toFixed(2) + ' M';
+    if (v >= 1e3) return (v / 1e3).toFixed(1) + ' K';
+    return String(Math.round(v));
+  }
+
+  function formatDuration(sec) {
+    if (!sec || sec <= 0) return '已重置';
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    return h > 0 ? `约 ${h}h${m}m 后最旧记录滑出` : `约 ${m}m 后最旧记录滑出`;
+  }
+
+  function switchOpsTab(tab) {
+    activeOpsTab = tab;
+    const isUsage = tab === 'usage';
+    btnTabOps?.classList.toggle('active', !isUsage);
+    btnTabUsage?.classList.toggle('active', isUsage);
+    if (stageWrap) stageWrap.style.display = isUsage ? 'none' : '';
+    if (dockEl) dockEl.style.display = isUsage ? 'none' : '';
+    if (usageView) usageView.classList.toggle('open', isUsage);
+    if (topControls) {
+      topControls.style.position = isUsage ? 'fixed' : 'absolute';
+    }
+    if (isUsage) pollTokenUsage();
+  }
+
+  btnTabOps?.addEventListener('click', () => switchOpsTab('ops'));
+  btnTabUsage?.addEventListener('click', () => switchOpsTab('usage'));
+
+  async function pollTokenUsage() {
+    try {
+      const res = await fetch('/token-usage', { cache: 'no-store' });
+      const u = await res.json();
+      if (!u?.ok) return;
+      document.getElementById('u-poetic-title').textContent =
+        `「${u.poetic?.title || ''}」（第 ${u.poetic?.tier || 1} 档 / ${u.poetic?.totalTiers || 5} 档）`;
+      document.getElementById('u-poetic-hint').textContent = u.poetic?.hint || '';
+      document.getElementById('u-scope-note').textContent = u.scopeNote || '';
+      document.getElementById('u-real-tokens').textContent = formatTok(u.totalRealTokens);
+      document.getElementById('u-cache-rate').textContent = `${((u.cacheHitRate || 0) * 100).toFixed(1)}%`;
+      document.getElementById('u-sessions').textContent = `${u.sessionsCount || 0} / ${(u.requestsCount || 0).toLocaleString()}`;
+      document.getElementById('u-primary-model').textContent = u.primaryModel || '—';
+
+      const p5 = u.window5h?.percent ?? 0;
+      const p7 = u.window7d?.percent ?? 0;
+      document.getElementById('u-5h-label').textContent =
+        `${p5}% (${formatTok(u.window5h?.realTokens || 0)}) · ${formatDuration(u.window5h?.resetInSec || 0)}`;
+      document.getElementById('u-5h-bar').style.width = `${p5}%`;
+      document.getElementById('u-7d-label').textContent =
+        `${p7}% (${formatTok(u.window7d?.realTokens || 0)})`;
+      document.getElementById('u-7d-bar').style.width = `${p7}%`;
+
+      const tbody = document.getElementById('u-models-body');
+      if (tbody) {
+        tbody.innerHTML = (u.models || [])
+          .map(
+            (m) => `<tr>
+              <td>${escapeHtml(m.model)}</td>
+              <td>${m.requests.toLocaleString()}</td>
+              <td>${formatTok(m.inputTokens)}</td>
+              <td>${formatTok(m.cacheReadTokens)}</td>
+              <td>${formatTok(m.outputTokens)}</td>
+              <td style="color:var(--cyan);font-weight:700;">${formatTok(m.realTokens)}</td>
+              <td>${((m.cacheHitRate || 0) * 100).toFixed(1)}%</td>
+            </tr>`
+          )
+          .join('');
+      }
+    } catch {
+      // ignore transient error
+    }
+  }
+  pollTokenUsage();
+  setInterval(pollTokenUsage, 5000);
+
+  let frameCount = 0;
+  let lastFpsTime = performance.now();
+  let t = 0;
+
+  function drawMain() {
+    const speedMult = overdrive ? 2.2 : (0.7 + (telemetry.activityLevel || 0.4) * 1.15);
+    t += 0.012 * speedMult;
+
+    mctx.clearRect(0, 0, W, H);
+
+    // 同心圆弧中心（位于屏幕左侧偏中，使右半圆弧优雅贯穿屏幕中偏右）
+    const cx = W * 0.24;
+    const cy = H * 0.52;
+    const rInner = Math.min(W, H) * 0.34;
+    const rMid = rInner + Math.min(W, H) * 0.14;
+    const rOuter = rMid + Math.min(W, H) * 0.13;
+
+    const sources = telemetry.sources || [];
+    const srcCount = Math.max(sources.length, 6);
+    const topY = Math.max(110, H * 0.22);
+    const botY = H - 24;
+    const stepY = (botY - topY) / Math.max(1, srcCount - 1);
+
+    // 1. 绘制左侧源节点与到内环的轨迹线
+    mctx.font = '10px ui-monospace, monospace';
+    for (let i = 0; i < sources.length; i++) {
+      const s = sources[i];
+      const sx = 18;
+      const sy = topY + i * stepY;
+
+      // 节点微条与标签
+      mctx.fillStyle = 'rgba(94, 234, 212, 0.78)';
+      mctx.fillText(`${s.id}`, sx, sy - 4);
+      mctx.fillStyle = 'rgba(226, 232, 240, 0.75)';
+      mctx.fillText(s.name, sx + 44, sy - 4);
+
+      // 微型进度条
+      mctx.fillStyle = 'rgba(148, 163, 184, 0.16)';
+      mctx.fillRect(sx, sy, 128, 3);
+      mctx.fillStyle = 'rgba(94, 234, 212, 0.72)';
+      mctx.fillRect(sx, sy, 128 * (s.progress || 0.8), 3);
+
+      // 连线汇聚到同心弧
+      const targetAngle = -0.68 + (i / Math.max(1, srcCount - 1)) * 1.36;
+      const ex = cx + Math.cos(targetAngle) * rInner;
+      const ey = cy + Math.sin(targetAngle) * rInner;
+      const ctrlX = (sx + 132 + ex) * 0.5;
+      const ctrlY = sy + (ey - sy) * 0.35;
+
+      mctx.beginPath();
+      mctx.moveTo(sx + 132, sy + 1);
+      mctx.quadraticCurveTo(ctrlX, ctrlY, ex, ey);
+      mctx.strokeStyle = i % 3 === 0 ? 'rgba(94, 234, 212, 0.26)' : 'rgba(226, 232, 240, 0.13)';
+      mctx.lineWidth = 1;
+      mctx.stroke();
+    }
+
+    // 2. 左侧高速奔涌粒子
+    for (const p of leftParticles) {
+      p.t += p.speed * speedMult;
+      if (p.t >= 1) {
+        p.t = 0;
+        p.srcIdx = Math.floor(Math.random() * Math.max(1, sources.length));
+      }
+      const i = p.srcIdx % Math.max(1, sources.length);
+      const sx = 150;
+      const sy = topY + i * stepY;
+      const targetAngle = -0.68 + (i / Math.max(1, srcCount - 1)) * 1.36 + (p.arcSlot - 0.5) * 0.12;
+      const ex = cx + Math.cos(targetAngle) * rInner;
+      const ey = cy + Math.sin(targetAngle) * rInner;
+      const ctrlX = (sx + ex) * 0.5;
+      const ctrlY = sy + (ey - sy) * 0.35;
+
+      const u = p.t;
+      const px = (1 - u) * (1 - u) * sx + 2 * (1 - u) * u * ctrlX + u * u * ex;
+      const py = (1 - u) * (1 - u) * sy + 2 * (1 - u) * u * ctrlY + u * u * ey;
+
+      mctx.fillStyle = p.bright ? 'rgba(241, 245, 249, 0.92)' : 'rgba(94, 234, 212, 0.85)';
+      mctx.fillRect(px - 1.2, py - 1.2, 2.4, 2.4);
+    }
+
+    // 3. 中偏右巨大同心多环圆弧 HUD
+    const drawArcRing = (radius, color, lineWidth, dash = []) => {
+      mctx.save();
+      mctx.beginPath();
+      mctx.setLineDash(dash);
+      mctx.arc(cx, cy, radius, -1.05, 1.05);
+      mctx.strokeStyle = color;
+      mctx.lineWidth = lineWidth;
+      mctx.stroke();
+      mctx.restore();
+    };
+
+    drawArcRing(rInner, 'rgba(94, 234, 212, 0.55)', 1.5);
+    drawArcRing(rInner + 6, 'rgba(226, 232, 240, 0.18)', 1, [3, 5]);
+    drawArcRing(rMid, 'rgba(94, 234, 212, 0.38)', 1.2);
+    drawArcRing(rOuter, 'rgba(94, 234, 212, 0.65)', 1.8);
+    drawArcRing(rOuter + 8, 'rgba(56, 189, 248, 0.2)', 1, [2, 6]);
+
+    // 精密径向刻度线
+    for (let a = -1.0; a <= 1.0; a += 0.04) {
+      const major = Math.abs(Math.round(a * 25) % 5) === 0;
+      const r1 = rOuter;
+      const r2 = rOuter + (major ? 12 : 5);
+      mctx.beginPath();
+      mctx.moveTo(cx + Math.cos(a) * r1, cy + Math.sin(a) * r1);
+      mctx.lineTo(cx + Math.cos(a) * r2, cy + Math.sin(a) * r2);
+      mctx.strokeStyle = major ? 'rgba(94, 234, 212, 0.65)' : 'rgba(148, 163, 184, 0.25)';
+      mctx.lineWidth = 1;
+      mctx.stroke();
+    }
+
+    // 旋转扫描光弧
+    const scanA = Math.sin(t * 0.85) * 0.72;
+    mctx.save();
+    mctx.beginPath();
+    mctx.arc(cx, cy, rMid, scanA - 0.16, scanA + 0.16);
+    mctx.strokeStyle = 'rgba(94, 234, 212, 0.85)';
+    mctx.lineWidth = 3;
+    mctx.stroke();
+    mctx.restore();
+
+    // 4. 弧环内层填充微缩滚动代码流 & 工作流锚点
+    mctx.save();
+    mctx.font = '8.5px ui-monospace, monospace';
+    const scrollIdx = Math.floor(t * 2.5);
+    for (let k = -9; k <= 9; k++) {
+      const a = k * 0.088;
+      const tx = cx + Math.cos(a) * (rInner + 14);
+      const ty = cy + Math.sin(a) * (rInner + 14);
+      const snippet = codeSnippets[(k + 20 + scrollIdx) % codeSnippets.length];
+      mctx.fillStyle = k % 3 === 0 ? 'rgba(94, 234, 212, 0.72)' : 'rgba(203, 213, 225, 0.42)';
+      mctx.fillText(snippet.slice(0, 30), tx, ty);
+
+      // 外环数字指标矩阵
+      const mx = cx + Math.cos(a) * (rMid + 12);
+      const my = cy + Math.sin(a) * (rMid + 12);
+      const numStr = `${(Math.abs(Math.sin(t + k)) * 99).toFixed(1)}  ${(Math.abs(Math.cos(t * 0.7 + k)) * 9).toFixed(2)}`;
+      mctx.fillStyle = 'rgba(148, 163, 184, 0.48)';
+      mctx.fillText(numStr, mx, my);
+    }
+
+    // 5 个工作流锚点标签
+    const workflows = [
+      { a: -0.62, label: 'W01 · Context Retrieval' },
+      { a: -0.31, label: 'W02 · Reasoning Core' },
+      { a: 0.0, label: 'W03 · Code Synthesis' },
+      { a: 0.31, label: 'W04 · Tool Execution' },
+      { a: 0.62, label: 'W05 · Verification' },
+    ];
+    mctx.font = 'bold 9.5px ui-monospace, monospace';
+    for (const wf of workflows) {
+      const ax = cx + Math.cos(wf.a) * rInner;
+      const ay = cy + Math.sin(wf.a) * rInner;
+      mctx.fillStyle = '#5eead4';
+      mctx.beginPath();
+      mctx.arc(ax, ay, 3.2, 0, Math.PI * 2);
+      mctx.fill();
+      mctx.fillStyle = 'rgba(241, 245, 249, 0.88)';
+      mctx.fillText(wf.label, ax - 118, ay + 3);
+    }
+    mctx.restore();
+
+    // 5. 右侧密集青绿色水平/放射粒子射线束（最具标志性的视觉爆发）
+    for (const ray of rightRays) {
+      ray.dist += ray.speed * speedMult;
+      if (ray.dist > 1) {
+        ray.dist = 0;
+        ray.angle = (Math.random() - 0.5) * 1.12;
+      }
+      const startX = cx + Math.cos(ray.angle) * (rOuter + 6);
+      const startY = cy + Math.sin(ray.angle) * (rOuter + 6);
+      const span = W - startX + 80;
+      const x1 = startX + ray.dist * span;
+      const y1 = startY + ray.angle * ray.dist * 70;
+      const x2 = x1 + ray.len * (0.6 + ray.dist * 0.9);
+      const y2 = y1 + ray.angle * 8;
+
+      const fade = Math.sin(ray.dist * Math.PI) * ray.alpha;
+      const grad = mctx.createLinearGradient(x1, y1, x2, y2);
+      const col = ray.cyan ? `rgba(94, 234, 212, ${fade.toFixed(3)})` : `rgba(226, 232, 240, ${(fade * 0.85).toFixed(3)})`;
+      grad.addColorStop(0, 'rgba(94, 234, 212, 0)');
+      grad.addColorStop(0.6, col);
+      grad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+      mctx.strokeStyle = grad;
+      mctx.lineWidth = ray.cyan ? 1.3 : 0.9;
+      mctx.beginPath();
+      mctx.moveTo(x1, y1);
+      mctx.lineTo(x2, y2);
+      mctx.stroke();
+    }
+  }
+
+  function drawFlowPanel() {
+    flowStep++;
+    if (flowStep % 4 === 0) {
+      document.getElementById('flow-step').textContent = `step ${flowStep}`;
+    }
+    fctx.fillStyle = 'rgba(6, 10, 14, 0.14)';
+    fctx.fillRect(0, 0, FW, FH);
+
+    const mult = (overdrive ? 2.0 : 1.0) * flowBurst;
+    for (const p of flowParticles) {
+      const px = p.x * FW;
+      const py = p.y * FH;
+      const angle =
+        Math.sin(p.x * 6.5 + t * 0.8) * Math.cos(p.y * 5.2 - t * 0.6) * Math.PI * 2;
+      const vx = Math.cos(angle) * 1.15 * mult;
+      const vy = Math.sin(angle) * 1.15 * mult;
+      const nx = px + vx;
+      const ny = py + vy;
+
+      fctx.strokeStyle = p.life > 0.5 ? 'rgba(94, 234, 212, 0.55)' : 'rgba(226, 232, 240, 0.42)';
+      fctx.lineWidth = 1;
+      fctx.beginPath();
+      fctx.moveTo(px, py);
+      fctx.lineTo(nx, ny);
+      fctx.stroke();
+
+      p.x = nx / FW;
+      p.y = ny / FH;
+      p.life -= 0.006;
+      if (p.life <= 0 || p.x < 0 || p.x > 1 || p.y < 0 || p.y > 1) {
+        p.x = Math.random();
+        p.y = Math.random();
+        p.life = 0.7 + Math.random() * 0.3;
+      }
+    }
+  }
+
+  function loop(now) {
+    if (!document.hidden) {
+      drawMain();
+      drawFlowPanel();
+      frameCount++;
+      if (now - lastFpsTime >= 1000) {
+        document.getElementById('dyn-fps').textContent = String(frameCount);
+        frameCount = 0;
+        lastFpsTime = now;
+      }
+    }
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
