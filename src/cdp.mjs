@@ -48,12 +48,18 @@ export async function probeCdpPort(port) {
   }
 }
 
-export function isAntigravityUiTarget(target) {
+export function isAntigravityUiTarget(target, mediaPort = 9223) {
   if (!target || !target.webSocketDebuggerUrl) return false;
   if (target.type !== 'page' && target.type !== 'app') return false;
   const url = String(target.url || '');
+  const port = Number(mediaPort) || 9223;
   // 仅匹配 Antigravity 本地主界面，跳过内置浏览器打开的外部网页、data: 启动页及插件自身 /ops 页
-  if (url.startsWith('http://127.0.0.1:9223/')) return false;
+  if (
+    url.startsWith(`http://127.0.0.1:${port}/`) ||
+    url.startsWith(`http://localhost:${port}/`)
+  ) {
+    return false;
+  }
   return (
     url.startsWith('https://127.0.0.1:') ||
     url.startsWith('http://127.0.0.1:') ||
@@ -62,7 +68,7 @@ export function isAntigravityUiTarget(target) {
   );
 }
 
-export async function listTargets(port) {
+export async function listTargets(port, mediaPort = 9223) {
   const res = await fetch(`http://127.0.0.1:${port}/json/list`, {
     signal: AbortSignal.timeout(1500),
   });
@@ -70,7 +76,8 @@ export async function listTargets(port) {
     throw new Error(`CDP /json/list failed with status ${res.status}`);
   }
   const targets = await res.json();
-  return targets.filter(isAntigravityUiTarget);
+  if (!Array.isArray(targets)) return [];
+  return targets.filter((t) => isAntigravityUiTarget(t, mediaPort));
 }
 
 /**
@@ -85,20 +92,38 @@ export class CdpClient {
     this.eventHandlers = new Set();
   }
 
-  async connect() {
+  async connect(timeoutMs = 5000) {
     return new Promise((resolve, reject) => {
       const ws = new WebSocket(this.wsUrl);
       this.ws = ws;
+      let settled = false;
+
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        try {
+          ws.close();
+        } catch {
+          // ignore close errors
+        }
+        reject(new Error('CDP WebSocket connect timeout'));
+      }, timeoutMs);
 
       const onOpen = () => {
+        if (settled) return;
+        settled = true;
         cleanup();
         resolve(this);
       };
       const onError = (err) => {
+        if (settled) return;
+        settled = true;
         cleanup();
         reject(err instanceof Error ? err : new Error('WebSocket connection error'));
       };
       const cleanup = () => {
+        clearTimeout(timer);
         ws.removeEventListener('open', onOpen);
         ws.removeEventListener('error', onError);
       };
@@ -175,9 +200,26 @@ export class CdpClient {
     return res?.result?.value;
   }
 
+  isOpen() {
+    return Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
+  }
+
   close() {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.close();
+    for (const [, pending] of this.pending) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error('WebSocket closed'));
+    }
+    this.pending.clear();
+    this.eventHandlers.clear();
+    if (
+      this.ws &&
+      (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)
+    ) {
+      try {
+        this.ws.close();
+      } catch {
+        // ignore close errors
+      }
     }
   }
 }

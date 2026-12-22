@@ -1,5 +1,6 @@
 .DS_Store
 dict/config.json
+dict/accounts.json
 dict/untranslated.json
 *.log
 node_modules/

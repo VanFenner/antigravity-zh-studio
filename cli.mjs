@@ -9,6 +9,7 @@ import {
   BASE_DICT_FILE,
   CUSTOM_DICT_FILE,
   ROOT_DIR,
+  accountManager,
   injectOnce,
   loadConfig,
   loadMergedDict,
@@ -44,6 +45,14 @@ Antigravity 汉化插件 (CDP 无侵入式) - 用法:
   node cli.mjs sync-dict     从 GitHub (CHANPAJN/antigravity-langpack) 更新基础中文词库
   node cli.mjs check         校验脚本语法与词典 JSON 完整性
   node cli.mjs daemon        在前台运行后台监听守护进程
+
+多账号管理（凭据仅存 macOS 系统钥匙串）:
+  node cli.mjs account list              查看当前登录与已保存账号
+  node cli.mjs account save [别名]       备份/更新当前账号到钥匙串
+  node cli.mjs account rename <id> <别名> 修改账号别名
+  node cli.mjs account switch <id|别名>  备份当前号并切换重启至目标账号
+  node cli.mjs account remove <id>       移除非当前账号
+  node cli.mjs account add-new           备份当前号、清空登录态并重启到登录页
 `);
 }
 
@@ -225,6 +234,7 @@ function cmdCheck() {
   const filesToSyntaxCheck = [
     path.join(ROOT_DIR, 'cli.mjs'),
     path.join(ROOT_DIR, 'src', 'cdp.mjs'),
+    path.join(ROOT_DIR, 'src', 'accounts.mjs'),
     path.join(ROOT_DIR, 'src', 'daemon.mjs'),
     path.join(ROOT_DIR, 'src', 'injector.js'),
   ];
@@ -242,10 +252,116 @@ function cmdCheck() {
     }
   }
   const merged = loadMergedDict();
-  console.log(`检查通过：4 个脚本语法正常，合并词典有效词条 ${Object.keys(merged).length} 条。`);
+  console.log(`检查通过：${filesToSyntaxCheck.length} 个脚本语法正常，合并词典有效词条 ${Object.keys(merged).length} 条。`);
 }
 
-const [, , cmd, arg] = process.argv;
+async function cmdAccount(sub, rest) {
+  const action = sub || 'list';
+  if (action === 'list' || action === 'ls') {
+    const status = accountManager.getStatus();
+    console.log('=== Antigravity 多账号状态 ===');
+    if (status.active.unavailable) {
+      console.log(`当前登录: 无法读取 (${status.active.error})`);
+    } else if (!status.active.exists) {
+      console.log('当前登录: 未检测到活跃登录');
+    } else {
+      const label = status.active.matchedAlias
+        ? `${status.active.matchedAlias} (已存档)`
+        : '未存档';
+      console.log(`当前登录: ${status.active.email || status.active.slot} · ${label}`);
+    }
+    if (status.accounts.length === 0) {
+      console.log('已保存账号: 无（可运行 node cli.mjs account save 主号）');
+      return;
+    }
+    console.log('已保存账号:');
+    for (const a of status.accounts) {
+      const mark = a.isActive ? '*' : ' ';
+      console.log(
+        `  ${mark} ${a.id} | ${a.alias || '未命名'} | ${a.email || '-'} | 最近使用: ${a.lastUsedAt || '-'}`
+      );
+    }
+    return;
+  }
+
+  if (action === 'save') {
+    const alias = rest.join(' ').trim();
+    const res = accountManager.saveCurrent({ alias });
+    if (!res.ok) {
+      console.error(`保存失败: ${res.error}`);
+      process.exit(1);
+    }
+    console.log(`已存档: ${res.savedAccount.id} | ${res.savedAccount.alias} | ${res.savedAccount.email || '-'}`);
+    return;
+  }
+
+  if (action === 'rename') {
+    const [id, ...aliasParts] = rest;
+    const alias = aliasParts.join(' ').trim();
+    const res = accountManager.renameAccount({ id, alias });
+    if (!res.ok) {
+      console.error(`重命名失败: ${res.error}`);
+      process.exit(1);
+    }
+    console.log(`已重命名 ${id} -> ${alias}`);
+    return;
+  }
+
+  if (action === 'switch') {
+    const query = rest.join(' ').trim();
+    if (!query) {
+      console.error('用法: node cli.mjs account switch <id|别名|邮箱>');
+      process.exit(1);
+    }
+    const status = accountManager.getStatus();
+    const match = status.accounts.find(
+      (a) => a.id === query || a.alias === query || a.email === query.toLowerCase()
+    );
+    if (!match) {
+      console.error(`未找到匹配账号: ${query}`);
+      process.exit(1);
+    }
+    console.log(`正在备份当前账号并切换重启至「${match.alias || match.email || match.id}」...`);
+    const res = await accountManager.switchTo({ id: match.id, relaunch: true });
+    if (!res.ok) {
+      console.error(`切换失败: ${res.error}`);
+      process.exit(1);
+    }
+    console.log(`已切换至: ${res.switchedTo.alias || res.switchedTo.email}`);
+    return;
+  }
+
+  if (action === 'remove' || action === 'rm') {
+    const id = (rest[0] || '').trim();
+    if (!id) {
+      console.error('用法: node cli.mjs account remove <id>');
+      process.exit(1);
+    }
+    const res = accountManager.removeAccount({ id });
+    if (!res.ok) {
+      console.error(`移除失败: ${res.error}`);
+      process.exit(1);
+    }
+    console.log(`已移除账号: ${id}`);
+    return;
+  }
+
+  if (action === 'add-new') {
+    console.log('正在备份当前账号、清空活跃登录态并重启 Antigravity 至登录页...');
+    const res = await accountManager.addNewAccount({ relaunch: true });
+    if (!res.ok) {
+      console.error(`操作失败: ${res.error}`);
+      process.exit(1);
+    }
+    console.log('已完成。请在新窗口登录新账号后执行: node cli.mjs account save <别名>');
+    return;
+  }
+
+  console.error(`未知 account 子命令: ${action}`);
+  process.exit(1);
+}
+
+const [, , cmd, arg, ...restArgs] = process.argv;
 
 switch (cmd) {
   case 'launch':
@@ -329,6 +445,12 @@ switch (cmd) {
     break;
   case 'check':
     cmdCheck();
+    break;
+  case 'account':
+    await cmdAccount(arg, restArgs);
+    break;
+  case 'accounts':
+    await cmdAccount('list', []);
     break;
   default:
     printHelp();

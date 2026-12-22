@@ -4,7 +4,7 @@
  */
 (function initAntigravityZhPlugin(payload) {
   const GLOBAL_KEY = '__AGY_ZH_PLUGIN__';
-  const VERSION = 21;
+  const VERSION = 25;
   const SKIP_TAGS = new Set([
     'SCRIPT',
     'STYLE',
@@ -50,8 +50,17 @@
     if (existing) {
       if (existing.version !== VERSION) {
         if (existing.observer) existing.observer.disconnect();
+        if (existing.pendingTimer) {
+          clearTimeout(existing.pendingTimer);
+          existing.pendingTimer = null;
+        }
+        if (existing.confirmTimer) {
+          clearTimeout(existing.confirmTimer);
+          existing.confirmTimer = null;
+        }
         if (typeof existing.destroyEffects === 'function') existing.destroyEffects();
         if (typeof existing.destroyPixelOffice === 'function') existing.destroyPixelOffice();
+        if (typeof existing.destroyOpsOverlay === 'function') existing.destroyOpsOverlay();
         if (typeof existing.destroyBgMedia === 'function') existing.destroyBgMedia();
         if (typeof existing.destroyBgVideo === 'function') existing.destroyBgVideo();
         if (typeof existing.cleanupDockListeners === 'function') existing.cleanupDockListeners();
@@ -149,13 +158,23 @@
       mediaLibrary: data.mediaLibrary || { folders: [], items: [] },
       apiBase: typeof data.apiBase === 'string' ? data.apiBase : 'http://127.0.0.1:9223',
       panelOpen: false,
-      activeTab: 'bg',
+      activeTab: 'look',
       busyAction: false,
+      dictMaintOpen: false,
+      accountsData: null,
+      accountsFetching: false,
+      accountsLastFetch: 0,
+      accountNotice: '',
+      accountError: '',
+      editingAccountId: null,
+      confirmActionKey: null,
+      confirmTimer: null,
       translatedCount: 0,
       observer: null,
       pendingTimer: null,
       fxCleanup: null,
       officeCleanup: null,
+      opsCleanup: null,
       mediaCleanup: null,
       tokenUsage: null,
       tokenUsageFetching: false,
@@ -186,6 +205,462 @@
           // ignore network errors
         } finally {
           this.tokenUsageFetching = false;
+        }
+      },
+
+      setConfirmAction(key) {
+        if (this.confirmTimer) {
+          clearTimeout(this.confirmTimer);
+          this.confirmTimer = null;
+        }
+        this.confirmActionKey = key || null;
+        if (key) {
+          this.confirmTimer = setTimeout(() => {
+            this.confirmActionKey = null;
+            this.confirmTimer = null;
+            this.renderAccountsUI();
+          }, 4000);
+        }
+      },
+
+      async fetchAccounts(force = false, interactive = false) {
+        if (!this.apiBase || this.accountsFetching) return;
+        const now = Date.now();
+        if (!force && now - this.accountsLastFetch < 15000) return;
+        this.accountsFetching = true;
+        try {
+          const qs = interactive ? '?interactive=1' : '';
+          const res = await fetch(`${this.apiBase}/accounts${qs}`, { cache: 'no-store' });
+          if (res.status === 404) {
+            this.accountError = '守护进程未重载（404），请重启 com.antigravity.zh-studio';
+            return;
+          }
+          const raw = await res.text();
+          let json = null;
+          try {
+            json = raw ? JSON.parse(raw) : null;
+          } catch {
+            this.accountError = raw ? raw.slice(0, 120) : `HTTP ${res.status}`;
+            return;
+          }
+          if (res.ok && json?.ok) {
+            this.accountsData = json;
+            this.accountsLastFetch = Date.now();
+            this.accountError = '';
+          } else {
+            this.accountError = json?.error || `读取账号状态失败 (HTTP ${res.status})`;
+          }
+        } catch (err) {
+          this.accountError = `连接守护进程失败：${err.message}`;
+        } finally {
+          this.accountsFetching = false;
+          this.renderAccountsUI();
+        }
+      },
+
+      renderAccountsUI() {
+        const data = this.accountsData;
+        const active = data?.active || null;
+        const accounts = Array.isArray(data?.accounts) ? data.accounts : [];
+
+        // 1. 更新顶栏账号状态胶囊
+        const pill = document.getElementById('agy-header-account-pill');
+        if (pill) {
+          pill.innerHTML = '';
+          const dot = document.createElement('span');
+          Object.assign(dot.style, {
+            width: '6px',
+            height: '6px',
+            borderRadius: '50%',
+            flexShrink: '0',
+          });
+          const label = document.createElement('span');
+          Object.assign(label.style, {
+            maxWidth: '92px',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          });
+          if (active?.matchedAlias) {
+            dot.style.background = '#22c55e';
+            label.textContent = active.matchedAlias;
+          } else if (active?.exists) {
+            dot.style.background = '#f59e0b';
+            label.textContent = active.email ? active.email.split('@')[0] : '未存档账号';
+          } else if (active?.needsAuth) {
+            dot.style.background = '#f59e0b';
+            label.textContent = '待授权';
+          } else {
+            dot.style.background = '#64748b';
+            label.textContent = '账号管理';
+          }
+          const caret = document.createElement('span');
+          caret.textContent = '▾';
+          caret.style.fontSize = '9px';
+          caret.style.opacity = '0.75';
+          pill.appendChild(dot);
+          pill.appendChild(label);
+          pill.appendChild(caret);
+        }
+
+        // 2. 更新账号页当前账号卡片
+        const curTitle = document.getElementById('agy-acc-cur-title');
+        const curTag = document.getElementById('agy-acc-cur-tag');
+        if (curTitle && curTag) {
+          if (!data) {
+            curTitle.textContent = this.accountsFetching ? '正在读取钥匙串状态...' : '等待守护进程响应...';
+            curTag.textContent = '';
+            curTag.style.display = 'none';
+          } else if (active?.needsAuth) {
+            curTitle.textContent = '首次需授权钥匙串：点「↻ 刷新」或「保存/更新当前」';
+            curTag.textContent = '待授权';
+            curTag.style.display = 'inline-block';
+            curTag.style.background = 'rgba(245, 158, 11, 0.22)';
+            curTag.style.color = '#fcd34d';
+          } else if (active?.unavailable) {
+            curTitle.textContent = active.error || '钥匙串暂不可用';
+            curTag.textContent = '不可用';
+            curTag.style.display = 'inline-block';
+            curTag.style.background = 'rgba(239, 68, 68, 0.22)';
+            curTag.style.color = '#fca5a5';
+          } else if (!active?.exists) {
+            curTitle.textContent = '未检测到活跃登录';
+            curTag.textContent = '未登录';
+            curTag.style.display = 'inline-block';
+            curTag.style.background = 'rgba(148, 163, 184, 0.2)';
+            curTag.style.color = '#cbd5e1';
+          } else {
+            curTitle.textContent = active.email || `已登录 (${active.slot || 'keychain'})`;
+            curTag.style.display = 'inline-block';
+            if (active.matchedId) {
+              curTag.textContent = `已存档: ${active.matchedAlias || '未命名'}`;
+              curTag.style.background = 'rgba(34, 197, 94, 0.2)';
+              curTag.style.color = '#86efac';
+            } else {
+              curTag.textContent = '未存档';
+              curTag.style.background = 'rgba(245, 158, 11, 0.2)';
+              curTag.style.color = '#fcd34d';
+            }
+          }
+        }
+
+        // 3. 更新「+ 登录新号」二段确认文案
+        const addNewBtn = document.getElementById('agy-acc-add-new');
+        if (addNewBtn) {
+          const confirming = this.confirmActionKey === 'add-new';
+          addNewBtn.textContent = confirming ? '确认退出并登新号?' : '+ 登录新号';
+          addNewBtn.style.background = confirming
+            ? 'rgba(245, 158, 11, 0.32)'
+            : 'rgba(255, 255, 255, 0.07)';
+          addNewBtn.style.borderColor = confirming
+            ? 'rgba(251, 191, 36, 0.7)'
+            : 'rgba(255, 255, 255, 0.14)';
+          addNewBtn.style.color = confirming ? '#fde68a' : '#e2e8f0';
+        }
+
+        // 4. 更新提示与错误栏
+        const banner = document.getElementById('agy-acc-banner');
+        if (banner) {
+          if (this.accountError) {
+            banner.style.display = 'block';
+            banner.style.background = 'rgba(239, 68, 68, 0.16)';
+            banner.style.borderColor = 'rgba(248, 113, 113, 0.38)';
+            banner.style.color = '#fecaca';
+            banner.textContent = this.accountError;
+          } else if (this.accountNotice) {
+            banner.style.display = 'block';
+            banner.style.background = 'rgba(59, 130, 246, 0.16)';
+            banner.style.borderColor = 'rgba(96, 165, 250, 0.38)';
+            banner.style.color = '#bfdbfe';
+            banner.textContent = this.accountNotice;
+          } else {
+            banner.style.display = 'none';
+            banner.textContent = '';
+          }
+        }
+
+        // 5. 渲染已保存账号列表
+        const listEl = document.getElementById('agy-account-list');
+        if (!listEl) return;
+        listEl.innerHTML = '';
+
+        if (accounts.length === 0) {
+          const empty = document.createElement('div');
+          empty.textContent = '暂无已保存账号，点击上方「保存/更新当前」开始存档';
+          Object.assign(empty.style, {
+            fontSize: '10.5px',
+            color: '#94a3b8',
+            textAlign: 'center',
+            padding: '12px 6px',
+            lineHeight: '1.5',
+            borderRadius: '8px',
+            border: '1px dashed rgba(255, 255, 255, 0.12)',
+          });
+          listEl.appendChild(empty);
+          return;
+        }
+
+        const makeMiniBtn = (label, styles, onClick) => {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.textContent = label;
+          Object.assign(b.style, {
+            padding: '2px 6px',
+            fontSize: '10px',
+            fontWeight: '600',
+            borderRadius: '5px',
+            border: '1px solid rgba(255, 255, 255, 0.14)',
+            background: 'rgba(255, 255, 255, 0.06)',
+            color: '#e2e8f0',
+            cursor: 'pointer',
+            flexShrink: '0',
+            ...styles,
+          });
+          b.addEventListener('click', (e) => {
+            e.stopPropagation();
+            onClick();
+          });
+          return b;
+        };
+
+        for (const item of accounts) {
+          const row = document.createElement('div');
+          Object.assign(row.style, {
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '5px',
+            padding: '7px 8px',
+            borderRadius: '8px',
+            background: item.isActive
+              ? 'rgba(34, 197, 94, 0.12)'
+              : 'rgba(255, 255, 255, 0.05)',
+            border: item.isActive
+              ? '1px solid rgba(74, 222, 128, 0.42)'
+              : '1px solid rgba(255, 255, 255, 0.1)',
+          });
+
+          if (this.editingAccountId === item.id) {
+            const editRow = document.createElement('div');
+            Object.assign(editRow.style, { display: 'flex', gap: '4px', alignItems: 'center' });
+            const inp = document.createElement('input');
+            inp.type = 'text';
+            inp.value = item.alias || '';
+            inp.placeholder = '输入新别名...';
+            inp.maxLength = 32;
+            Object.assign(inp.style, {
+              flex: '1',
+              minWidth: '0',
+              padding: '3px 6px',
+              fontSize: '11px',
+              borderRadius: '5px',
+              border: '1px solid rgba(96, 165, 250, 0.6)',
+              background: 'rgba(15, 23, 32, 0.9)',
+              color: '#f8fafc',
+              outline: 'none',
+            });
+            inp.addEventListener('click', (e) => e.stopPropagation());
+            const doSave = async () => {
+              const nextAlias = inp.value.trim();
+              if (!nextAlias) {
+                this.accountError = '别名不能为空';
+                this.renderAccountsUI();
+                return;
+              }
+              try {
+                const res = await this.apiPost('/accounts/rename', {
+                  id: item.id,
+                  alias: nextAlias,
+                });
+                if (res?.ok) {
+                  this.accountsData = res;
+                  this.editingAccountId = null;
+                  this.accountError = '';
+                  this.accountNotice = `已重命名为「${nextAlias}」`;
+                } else {
+                  this.accountError = res?.error || '重命名失败';
+                }
+              } catch (err) {
+                this.accountError = `重命名失败：${err.message}`;
+              }
+              this.renderAccountsUI();
+            };
+            inp.addEventListener('keydown', (e) => {
+              e.stopPropagation();
+              if (e.key === 'Enter') doSave();
+              if (e.key === 'Escape') {
+                this.editingAccountId = null;
+                this.renderAccountsUI();
+              }
+            });
+            editRow.appendChild(inp);
+            editRow.appendChild(
+              makeMiniBtn('存', { background: '#3b82f6', borderColor: '#3b82f6', color: '#fff' }, doSave)
+            );
+            editRow.appendChild(
+              makeMiniBtn('取消', {}, () => {
+                this.editingAccountId = null;
+                this.renderAccountsUI();
+              })
+            );
+            row.appendChild(editRow);
+            listEl.appendChild(row);
+            requestAnimationFrame(() => inp.focus());
+            continue;
+          }
+
+          const top = document.createElement('div');
+          Object.assign(top.style, {
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '6px',
+          });
+
+          const left = document.createElement('div');
+          Object.assign(left.style, {
+            display: 'flex',
+            alignItems: 'center',
+            gap: '7px',
+            minWidth: '0',
+            flex: '1',
+          });
+          const dot = document.createElement('span');
+          Object.assign(dot.style, {
+            width: '7px',
+            height: '7px',
+            borderRadius: '50%',
+            background: item.isActive ? '#22c55e' : '#64748b',
+            flexShrink: '0',
+          });
+          const infoCol = document.createElement('div');
+          Object.assign(infoCol.style, { minWidth: '0', flex: '1' });
+          const nameEl = document.createElement('div');
+          nameEl.textContent = item.alias || '未命名账号';
+          Object.assign(nameEl.style, {
+            fontSize: '11.5px',
+            fontWeight: '600',
+            color: '#f8fafc',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          });
+          const mailEl = document.createElement('div');
+          mailEl.textContent = item.email || item.id;
+          mailEl.title = item.email || item.id;
+          Object.assign(mailEl.style, {
+            fontSize: '9.5px',
+            color: '#94a3b8',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          });
+          infoCol.appendChild(nameEl);
+          infoCol.appendChild(mailEl);
+          left.appendChild(dot);
+          left.appendChild(infoCol);
+
+          const actions = document.createElement('div');
+          Object.assign(actions.style, {
+            display: 'flex',
+            alignItems: 'center',
+            gap: '4px',
+            flexShrink: '0',
+          });
+
+          if (item.isActive) {
+            const badge = document.createElement('span');
+            badge.textContent = '当前';
+            Object.assign(badge.style, {
+              padding: '2px 5px',
+              fontSize: '9.5px',
+              fontWeight: '600',
+              borderRadius: '4px',
+              background: 'rgba(34, 197, 94, 0.22)',
+              color: '#86efac',
+            });
+            actions.appendChild(badge);
+          } else {
+            const switchKey = `switch:${item.id}`;
+            const confirmingSwitch = this.confirmActionKey === switchKey;
+            actions.appendChild(
+              makeMiniBtn(
+                confirmingSwitch ? '确认重启?' : '切换',
+                confirmingSwitch
+                  ? { background: 'rgba(59, 130, 246, 0.85)', borderColor: '#60a5fa', color: '#fff' }
+                  : { background: 'rgba(59, 130, 246, 0.24)', borderColor: 'rgba(96, 165, 250, 0.45)', color: '#dbeafe' },
+                async () => {
+                  if (!confirmingSwitch) {
+                    this.setConfirmAction(switchKey);
+                    this.renderAccountsUI();
+                    return;
+                  }
+                  this.setConfirmAction(null);
+                  this.accountError = '';
+                  this.accountNotice = `正在备份当前账号并重启切换到「${item.alias || item.email}」...`;
+                  this.renderAccountsUI();
+                  try {
+                    const res = await this.apiPost('/accounts/switch', { id: item.id });
+                    if (!res?.ok) {
+                      this.accountNotice = '';
+                      this.accountError = res?.error || '切换账号失败';
+                      this.renderAccountsUI();
+                    }
+                  } catch (err) {
+                    this.accountNotice = '';
+                    this.accountError = `切换失败：${err.message}`;
+                    this.renderAccountsUI();
+                  }
+                }
+              )
+            );
+          }
+
+          actions.appendChild(
+            makeMiniBtn('✎', { padding: '2px 5px' }, () => {
+              this.setConfirmAction(null);
+              this.editingAccountId = item.id;
+              this.renderAccountsUI();
+            })
+          );
+
+          if (!item.isActive) {
+            const delKey = `del:${item.id}`;
+            const confirmingDel = this.confirmActionKey === delKey;
+            actions.appendChild(
+              makeMiniBtn(
+                confirmingDel ? '删?' : '×',
+                confirmingDel
+                  ? { background: 'rgba(239, 68, 68, 0.72)', borderColor: '#f87171', color: '#fff' }
+                  : { padding: '2px 5px', color: '#fca5a5' },
+                async () => {
+                  if (!confirmingDel) {
+                    this.setConfirmAction(delKey);
+                    this.renderAccountsUI();
+                    return;
+                  }
+                  this.setConfirmAction(null);
+                  try {
+                    const res = await this.apiPost('/accounts/remove', { id: item.id });
+                    if (res?.ok) {
+                      this.accountsData = res;
+                      this.accountError = '';
+                      this.accountNotice = `已移除「${item.alias || item.email}」`;
+                    } else {
+                      this.accountError = res?.error || '移除失败';
+                    }
+                  } catch (err) {
+                    this.accountError = `移除失败：${err.message}`;
+                  }
+                  this.renderAccountsUI();
+                }
+              )
+            );
+          }
+
+          top.appendChild(left);
+          top.appendChild(actions);
+          row.appendChild(top);
+          listEl.appendChild(row);
         }
       },
 
@@ -291,7 +766,7 @@
                 : d.allTokens > 0
                   ? 'linear-gradient(180deg,#60a5fa,#6366f1)'
                   : 'rgba(148,163,184,0.22)';
-              const tip = `${d.date} · 总计 ${fmt(d.allTokens)} · 约 ${fmtUsd(d.costUsd)} · ${d.requests} 次`;
+              const tip = this.escapeHtml(`${d.date} · 总计 ${fmt(d.allTokens)} · 约 ${fmtUsd(d.costUsd)} · ${d.requests} 次`);
               return `
                 <div title="${tip}" style="flex:1;display:flex;flex-direction:column;align-items:center;gap:3px;min-width:0;">
                   <div style="width:100%;height:46px;display:flex;align-items:flex-end;justify-content:center;">
@@ -324,10 +799,11 @@
                   const mAll = m.allTokens ?? (m.inputTokens || 0) + (m.cacheReadTokens || 0) + (m.outputTokens || 0);
                   const pct = Math.max(4, Math.round((mAll / maxVal) * 100));
                   const mHit = Math.round((m.cacheHitRate || 0) * 100);
+                  const safeModel = this.escapeHtml(m.model);
                   return `
                     <div style="display:flex;flex-direction:column;gap:2px;">
                       <div style="display:flex;justify-content:space-between;align-items:center;font-size:10px;gap:6px;">
-                        <span style="color:#e2e8f0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;" title="${m.model}">${m.model}</span>
+                        <span style="color:#e2e8f0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;" title="${safeModel}">${safeModel}</span>
                         <span style="color:#93c5fd;font-weight:600;flex-shrink:0;">${fmt(mAll)}</span>
                         <span style="color:#34d399;font-size:9px;flex-shrink:0;">${mHit}%</span>
                       </div>
@@ -409,7 +885,21 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
         });
-        return res.json();
+        const raw = await res.text();
+        if (res.status === 404) {
+          return {
+            ok: false,
+            error: '后台守护进程未重载（404），请重启 com.antigravity.zh-studio',
+          };
+        }
+        try {
+          return raw ? JSON.parse(raw) : { ok: res.ok };
+        } catch {
+          return {
+            ok: false,
+            error: raw ? raw.slice(0, 120) : `HTTP ${res.status}`,
+          };
+        }
       },
 
       translateDynamic(trimmed) {
@@ -473,11 +963,20 @@
         return null;
       },
 
+      escapeHtml(str) {
+        return String(str ?? '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+      },
+
       translateString(raw) {
         if (typeof raw !== 'string') return raw;
         const trimmed = raw.trim();
         if (!trimmed || looksLikeCodeOrPath(trimmed)) return raw;
-        const translated = this.dict[trimmed];
+        const translated = this.dict[trimmed] || this.translateDynamic(trimmed);
         if (!translated) return raw;
         const leading = raw.match(/^\s*/)?.[0] || '';
         const trailing = raw.match(/\s*$/)?.[0] || '';
@@ -1320,10 +1819,19 @@
         };
       },
 
+      destroyOpsOverlay() {
+        if (typeof this.opsCleanup === 'function') {
+          this.opsCleanup();
+          this.opsCleanup = null;
+        }
+        const el = document.getElementById('agy-ops-modal');
+        if (el) el.remove();
+      },
+
       openOpsOverlay() {
         const existing = document.getElementById('agy-ops-modal');
         if (existing) {
-          existing.remove();
+          this.destroyOpsOverlay();
           return;
         }
         const wrap = document.createElement('div');
@@ -1371,8 +1879,10 @@
         });
         const cleanup = () => {
           window.removeEventListener('keydown', onEsc);
+          this.opsCleanup = null;
           wrap.remove();
         };
+        this.opsCleanup = cleanup;
         const onEsc = (e) => {
           if (e.key === 'Escape') cleanup();
         };
@@ -1972,6 +2482,10 @@
         }
 
         let dock = existingDock;
+        if (dock && !document.getElementById('agy-tab-look')) {
+          dock.remove();
+          dock = null;
+        }
         if (!dock) {
           dock = document.createElement('div');
           dock.id = 'agy-zh-dock';
@@ -1995,22 +2509,68 @@
           panel.id = 'agy-zh-panel';
           Object.assign(panel.style, {
             display: 'none',
-            width: '276px',
+            width: '312px',
             maxHeight: 'calc(100vh - 80px)',
             overflowY: 'auto',
             padding: '10px 12px',
             borderRadius: '14px',
-            background: 'rgba(20, 22, 28, 0.9)',
+            background: 'rgba(20, 22, 28, 0.92)',
             border: '1px solid rgba(255, 255, 255, 0.14)',
             backdropFilter: 'blur(16px)',
-            boxShadow: '0 14px 36px rgba(0, 0, 0, 0.34)',
+            boxShadow: '0 14px 36px rgba(0, 0, 0, 0.36)',
             color: '#f3f4f6',
             fontSize: '12px',
             flexDirection: 'column',
-            gap: '10px',
+            gap: '9px',
           });
 
-          // 顶部分栏 Tab（主题 / 背景 / 特效 / 通用）
+          // 顶部身份栏：标题 + 当前账号状态胶囊
+          const headerBar = document.createElement('div');
+          headerBar.id = 'agy-panel-header';
+          Object.assign(headerBar.style, {
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            height: '26px',
+            gap: '8px',
+            paddingBottom: '2px',
+          });
+          const titleEl = document.createElement('span');
+          titleEl.textContent = 'Antigravity ZH';
+          Object.assign(titleEl.style, {
+            fontSize: '11.5px',
+            fontWeight: '700',
+            color: '#f8fafc',
+            letterSpacing: '0.01em',
+          });
+          const headerAccountPill = document.createElement('button');
+          headerAccountPill.id = 'agy-header-account-pill';
+          headerAccountPill.type = 'button';
+          headerAccountPill.title = '查看或切换 Antigravity 账号';
+          Object.assign(headerAccountPill.style, {
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '5px',
+            padding: '3px 8px',
+            fontSize: '10.5px',
+            fontWeight: '600',
+            color: '#e2e8f0',
+            borderRadius: '999px',
+            border: '1px solid rgba(255, 255, 255, 0.14)',
+            background: 'rgba(255, 255, 255, 0.06)',
+            cursor: 'pointer',
+          });
+          headerAccountPill.addEventListener('click', (e) => {
+            e.stopPropagation();
+            this.activeTab = 'account';
+            this.fetchAccounts(true);
+            this.syncDock();
+          });
+          headerBar.appendChild(titleEl);
+          headerBar.appendChild(headerAccountPill);
+          panel.appendChild(headerBar);
+
+          // 顶部分栏 Tab（外观 / 背景 / 效率 / 账号）
           const tabBar = document.createElement('div');
           Object.assign(tabBar.style, {
             display: 'grid',
@@ -2021,10 +2581,10 @@
             background: 'rgba(255, 255, 255, 0.06)',
           });
           for (const tab of [
-            { key: 'theme', label: '主题' },
+            { key: 'look', label: '外观' },
             { key: 'bg', label: '背景' },
-            { key: 'fx', label: '特效' },
-            { key: 'gen', label: '通用' },
+            { key: 'tools', label: '效率' },
+            { key: 'account', label: '账号' },
           ]) {
             const tb = document.createElement('button');
             tb.id = `agy-tab-${tab.key}`;
@@ -2042,6 +2602,7 @@
             tb.addEventListener('click', (e) => {
               e.stopPropagation();
               this.activeTab = tab.key;
+              if (tab.key === 'account') this.fetchAccounts(false);
               this.syncDock();
             });
             tabBar.appendChild(tb);
@@ -2131,65 +2692,89 @@
             return wrap;
           };
 
-          // === TAB 0: 主题与排版 ===
-          const secTheme = document.createElement('div');
-          secTheme.id = 'agy-sec-theme';
-          Object.assign(secTheme.style, { display: 'none', flexDirection: 'column', gap: '9px' });
+          // === TAB 0: 外观（纯色/毛玻璃主题 + 排版 + 粒子特效） ===
+          const secLook = document.createElement('div');
+          secLook.id = 'agy-sec-look';
+          Object.assign(secLook.style, { display: 'none', flexDirection: 'column', gap: '8px' });
 
-          const themeGrid = document.createElement('div');
-          Object.assign(themeGrid.style, {
-            display: 'grid',
-            gridTemplateColumns: '1fr 1fr',
-            gap: '6px',
-          });
-          for (const item of [
-            { key: 'default', label: '原生默认', dot: '#ffffff' },
-            { key: 'warm', label: '暖纸张', dot: '#f5e6d3' },
-            { key: 'matcha', label: '护眼青', dot: '#cde4d5' },
-            { key: 'obsidian', label: '暗夜黑', dot: '#1e222b' },
-            { key: 'obsidian-glass', label: '黑曜棱镜', dot: '#38bdf8' },
-            { key: 'warm-glass', label: '暖炭玻璃', dot: '#f59e0b' },
-            { key: 'daylight-glass', label: '日光晶透', dot: '#e0f2fe' },
-            { key: 'starlight-glass', label: '星海夜幕', dot: '#a78bfa' },
-          ]) {
-            const tb = document.createElement('button');
-            tb.id = `agy-theme-${item.key}`;
-            tb.type = 'button';
-            Object.assign(tb.style, {
-              display: 'flex',
-              alignItems: 'center',
+          const makeSubLabel = (text) => {
+            const el = document.createElement('div');
+            el.textContent = text;
+            Object.assign(el.style, {
+              fontSize: '10px',
+              fontWeight: '600',
+              color: '#94a3b8',
+              letterSpacing: '0.02em',
+            });
+            return el;
+          };
+
+          const makeThemeGrid = (items) => {
+            const grid = document.createElement('div');
+            Object.assign(grid.style, {
+              display: 'grid',
+              gridTemplateColumns: '1fr 1fr',
               gap: '6px',
-              padding: '6px 8px',
-              fontSize: '11px',
-              borderRadius: '8px',
-              border: '1px solid rgba(255,255,255,0.14)',
-              cursor: 'pointer',
             });
-            const dot = document.createElement('span');
-            Object.assign(dot.style, {
-              width: '10px',
-              height: '10px',
-              borderRadius: '50%',
-              background: item.dot,
-              border: '1px solid rgba(255,255,255,0.35)',
-              flexShrink: '0',
-            });
-            const lbl = document.createElement('span');
-            lbl.textContent = item.label;
-            tb.appendChild(dot);
-            tb.appendChild(lbl);
-            tb.addEventListener('click', (e) => {
-              e.stopPropagation();
-              this.themePreset = item.key;
-              this.syncTheme();
-              this.syncDock();
-              this.persistConfig({ themePreset: this.themePreset });
-            });
-            themeGrid.appendChild(tb);
-          }
-          secTheme.appendChild(themeGrid);
+            for (const item of items) {
+              const tb = document.createElement('button');
+              tb.id = `agy-theme-${item.key}`;
+              tb.type = 'button';
+              Object.assign(tb.style, {
+                display: 'flex',
+                alignItems: 'center',
+                gap: '6px',
+                padding: '6px 8px',
+                fontSize: '11px',
+                borderRadius: '8px',
+                border: '1px solid rgba(255,255,255,0.14)',
+                cursor: 'pointer',
+              });
+              const dot = document.createElement('span');
+              Object.assign(dot.style, {
+                width: '10px',
+                height: '10px',
+                borderRadius: '50%',
+                background: item.dot,
+                border: '1px solid rgba(255,255,255,0.35)',
+                flexShrink: '0',
+              });
+              const lbl = document.createElement('span');
+              lbl.textContent = item.label;
+              tb.appendChild(dot);
+              tb.appendChild(lbl);
+              tb.addEventListener('click', (e) => {
+                e.stopPropagation();
+                this.themePreset = item.key;
+                this.syncTheme();
+                this.syncDock();
+                this.persistConfig({ themePreset: this.themePreset });
+              });
+              grid.appendChild(tb);
+            }
+            return grid;
+          };
 
-          secTheme.appendChild(
+          secLook.appendChild(makeSubLabel('纯色主题'));
+          secLook.appendChild(
+            makeThemeGrid([
+              { key: 'default', label: '原生默认', dot: '#ffffff' },
+              { key: 'warm', label: '暖纸张', dot: '#f5e6d3' },
+              { key: 'matcha', label: '护眼青', dot: '#cde4d5' },
+              { key: 'obsidian', label: '暗夜黑', dot: '#1e222b' },
+            ])
+          );
+          secLook.appendChild(makeSubLabel('毛玻璃主题'));
+          secLook.appendChild(
+            makeThemeGrid([
+              { key: 'obsidian-glass', label: '黑曜棱镜', dot: '#38bdf8' },
+              { key: 'warm-glass', label: '暖炭玻璃', dot: '#f59e0b' },
+              { key: 'daylight-glass', label: '日光晶透', dot: '#e0f2fe' },
+              { key: 'starlight-glass', label: '星海夜幕', dot: '#a78bfa' },
+            ])
+          );
+
+          secLook.appendChild(
             makeSlider(
               '对话栏宽度',
               'agy-width-slider',
@@ -2213,7 +2798,7 @@
             )
           );
 
-          secTheme.appendChild(
+          secLook.appendChild(
             makeSlider(
               '阅读字号',
               'agy-font-slider',
@@ -2237,11 +2822,65 @@
             )
           );
 
+          const fxDivider = document.createElement('div');
+          Object.assign(fxDivider.style, {
+            height: '1px',
+            background: 'rgba(255,255,255,0.08)',
+            margin: '2px 0',
+          });
+          secLook.appendChild(fxDivider);
+
+          const swFx = makeSwitch('agy-sw-fx', () => {
+            this.effects = !this.effects;
+            this.syncEffects();
+            this.syncDock();
+            this.persistConfig({ effects: this.effects });
+          });
+          secLook.appendChild(makeRow('粒子与鼠标特效', swFx));
+
+          const presetRow = document.createElement('div');
+          Object.assign(presetRow.style, {
+            display: 'grid',
+            gridTemplateColumns: 'repeat(4, 1fr)',
+            gap: '5px',
+          });
+          for (const item of [
+            { key: 'sakura', label: '樱花' },
+            { key: 'stardust', label: '星尘' },
+            { key: 'firework', label: '烟花' },
+            { key: 'meteor', label: '流星' },
+          ]) {
+            const pBtn = document.createElement('button');
+            pBtn.id = `agy-preset-${item.key}`;
+            pBtn.type = 'button';
+            pBtn.textContent = item.label;
+            Object.assign(pBtn.style, {
+              padding: '5px 0',
+              fontSize: '11px',
+              borderRadius: '7px',
+              border: '1px solid rgba(255,255,255,0.14)',
+              cursor: 'pointer',
+            });
+            pBtn.addEventListener('click', (e) => {
+              e.stopPropagation();
+              this.effectPreset = item.key;
+              if (!this.effects) this.effects = true;
+              this.syncEffects();
+              this.syncDock();
+              this.persistConfig({
+                effects: this.effects,
+                effectPreset: this.effectPreset,
+              });
+            });
+            presetRow.appendChild(pBtn);
+          }
+          secLook.appendChild(presetRow);
+
           const resetThemeBtn = document.createElement('button');
           resetThemeBtn.type = 'button';
           resetThemeBtn.textContent = '恢复默认主题与排版';
           Object.assign(resetThemeBtn.style, {
-            padding: '4px 0',
+            padding: '5px 0',
             fontSize: '11px',
             borderRadius: '6px',
             border: '1px solid rgba(255,255,255,0.12)',
@@ -2258,8 +2897,8 @@
             this.syncDock();
             this.persistConfig({ themePreset: 'default', chatWidth: 960, fontSize: 14 });
           });
-          secTheme.appendChild(resetThemeBtn);
-          panel.appendChild(secTheme);
+          secLook.appendChild(resetThemeBtn);
+          panel.appendChild(secLook);
 
           // === TAB 1: 背景 ===
           const secBg = document.createElement('div');
@@ -2446,12 +3085,51 @@
           secBg.appendChild(fitRow);
           panel.appendChild(secBg);
 
-          // === TAB 2: 特效 ===
-          const secFx = document.createElement('div');
-          secFx.id = 'agy-sec-fx';
-          Object.assign(secFx.style, { display: 'none', flexDirection: 'column', gap: '10px' });
+          // === TAB 2: 效率（Token 统计 + 指挥大屏 + 汉化 + 可折叠词库维护） ===
+          const secTools = document.createElement('div');
+          secTools.id = 'agy-sec-tools';
+          Object.assign(secTools.style, { display: 'none', flexDirection: 'column', gap: '9px' });
 
-          // Agent 指挥大屏快捷入口（同款科幻战术可视化）
+          const tokenCard = document.createElement('div');
+          tokenCard.id = 'agy-token-card';
+          Object.assign(tokenCard.style, {
+            padding: '8px 9px',
+            borderRadius: '9px',
+            background: 'rgba(255, 255, 255, 0.05)',
+            border: '1px solid rgba(255, 255, 255, 0.1)',
+            touchAction: 'pan-y',
+            cursor: 'grab',
+          });
+          let swipeStartX = null;
+          let lastWheelAt = 0;
+          tokenCard.addEventListener('pointerdown', (e) => {
+            if (e.target && e.target.closest && e.target.closest('button')) return;
+            swipeStartX = e.clientX;
+          });
+          tokenCard.addEventListener('pointerup', (e) => {
+            if (swipeStartX === null) return;
+            const dx = e.clientX - swipeStartX;
+            swipeStartX = null;
+            if (Math.abs(dx) >= 28) {
+              this.setTokenPage(this.tokenPage + (dx < 0 ? 1 : -1));
+            }
+          });
+          tokenCard.addEventListener(
+            'wheel',
+            (e) => {
+              if (Math.abs(e.deltaX) > Math.abs(e.deltaY) && Math.abs(e.deltaX) > 22) {
+                const now = Date.now();
+                if (now - lastWheelAt > 280) {
+                  lastWheelAt = now;
+                  this.setTokenPage(this.tokenPage + (e.deltaX > 0 ? 1 : -1));
+                }
+              }
+            },
+            { passive: true }
+          );
+          secTools.appendChild(tokenCard);
+
+          // 监控工具区
           const opsRow = document.createElement('div');
           Object.assign(opsRow.style, {
             display: 'grid',
@@ -2499,53 +3177,7 @@
           });
           opsRow.appendChild(btnOpsModal);
           opsRow.appendChild(btnOpsExt);
-          secFx.appendChild(opsRow);
-
-          const swFx = makeSwitch('agy-sw-fx', () => {
-            this.effects = !this.effects;
-            this.syncEffects();
-            this.syncDock();
-            this.persistConfig({ effects: this.effects });
-          });
-          secFx.appendChild(makeRow('粒子与鼠标特效', swFx));
-
-          const presetRow = document.createElement('div');
-          Object.assign(presetRow.style, {
-            display: 'grid',
-            gridTemplateColumns: 'repeat(4, 1fr)',
-            gap: '5px',
-          });
-          for (const item of [
-            { key: 'sakura', label: '樱花' },
-            { key: 'stardust', label: '星尘' },
-            { key: 'firework', label: '烟花' },
-            { key: 'meteor', label: '流星' },
-          ]) {
-            const pBtn = document.createElement('button');
-            pBtn.id = `agy-preset-${item.key}`;
-            pBtn.type = 'button';
-            pBtn.textContent = item.label;
-            Object.assign(pBtn.style, {
-              padding: '5px 0',
-              fontSize: '11px',
-              borderRadius: '7px',
-              border: '1px solid rgba(255,255,255,0.14)',
-              cursor: 'pointer',
-            });
-            pBtn.addEventListener('click', (e) => {
-              e.stopPropagation();
-              this.effectPreset = item.key;
-              if (!this.effects) this.effects = true;
-              this.syncEffects();
-              this.syncDock();
-              this.persistConfig({
-                effects: this.effects,
-                effectPreset: this.effectPreset,
-              });
-            });
-            presetRow.appendChild(pBtn);
-          }
-          secFx.appendChild(presetRow);
+          secTools.appendChild(opsRow);
 
           const swOffice = makeSwitch('agy-sw-office', () => {
             this.pixelOffice = !this.pixelOffice;
@@ -2553,53 +3185,14 @@
             this.syncDock();
             this.persistConfig({ pixelOffice: this.pixelOffice });
           });
-          secFx.appendChild(makeRow('像素办公室 (AI干活小窗)', swOffice));
-          panel.appendChild(secFx);
+          secTools.appendChild(makeRow('像素办公室 (AI干活小窗)', swOffice));
 
-          // === TAB 3: 通用 ===
-          const secGen = document.createElement('div');
-          secGen.id = 'agy-sec-gen';
-          Object.assign(secGen.style, { display: 'none', flexDirection: 'column', gap: '10px' });
-
-          const tokenCard = document.createElement('div');
-          tokenCard.id = 'agy-token-card';
-          Object.assign(tokenCard.style, {
-            padding: '8px 9px',
-            borderRadius: '9px',
-            background: 'rgba(255, 255, 255, 0.05)',
-            border: '1px solid rgba(255, 255, 255, 0.1)',
-            touchAction: 'pan-y',
-            cursor: 'grab',
+          const toolsDivider = document.createElement('div');
+          Object.assign(toolsDivider.style, {
+            height: '1px',
+            background: 'rgba(255,255,255,0.08)',
           });
-          // 支持鼠标左右拖拽 & Mac 触控板双指左右轻扫翻页
-          let swipeStartX = null;
-          let lastWheelAt = 0;
-          tokenCard.addEventListener('pointerdown', (e) => {
-            if (e.target && e.target.closest && e.target.closest('button')) return;
-            swipeStartX = e.clientX;
-          });
-          tokenCard.addEventListener('pointerup', (e) => {
-            if (swipeStartX === null) return;
-            const dx = e.clientX - swipeStartX;
-            swipeStartX = null;
-            if (Math.abs(dx) >= 28) {
-              this.setTokenPage(this.tokenPage + (dx < 0 ? 1 : -1));
-            }
-          });
-          tokenCard.addEventListener(
-            'wheel',
-            (e) => {
-              if (Math.abs(e.deltaX) > Math.abs(e.deltaY) && Math.abs(e.deltaX) > 22) {
-                const now = Date.now();
-                if (now - lastWheelAt > 280) {
-                  lastWheelAt = now;
-                  this.setTokenPage(this.tokenPage + (e.deltaX > 0 ? 1 : -1));
-                }
-              }
-            },
-            { passive: true }
-          );
-          secGen.appendChild(tokenCard);
+          secTools.appendChild(toolsDivider);
 
           const swLang = makeSwitch('agy-sw-lang', () => {
             this.locale = this.locale === 'en' ? 'zh-CN' : 'en';
@@ -2607,7 +3200,7 @@
             this.syncDock();
             this.persistConfig({ locale: this.locale });
           });
-          secGen.appendChild(makeRow('中文界面汉化', swLang));
+          secTools.appendChild(makeRow('中文界面汉化', swLang));
 
           const swCss = makeSwitch('agy-sw-css', () => {
             this.customCssEnabled = !this.customCssEnabled;
@@ -2615,9 +3208,40 @@
             this.syncDock();
             this.persistConfig({ customCss: this.customCssEnabled });
           });
-          secGen.appendChild(makeRow('字体与弹窗过渡 CSS', swCss));
+          secTools.appendChild(makeRow('字体与弹窗过渡 CSS', swCss));
 
-          // 词库手动同步 & 扫描漏词按钮
+          // 可折叠「词库维护」区
+          const dictToggleBtn = document.createElement('button');
+          dictToggleBtn.id = 'agy-dict-toggle';
+          dictToggleBtn.type = 'button';
+          Object.assign(dictToggleBtn.style, {
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            padding: '5px 8px',
+            fontSize: '11px',
+            fontWeight: '600',
+            borderRadius: '7px',
+            border: '1px solid rgba(255,255,255,0.12)',
+            background: 'rgba(255,255,255,0.04)',
+            color: '#cbd5e1',
+            cursor: 'pointer',
+          });
+          dictToggleBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            this.dictMaintOpen = !this.dictMaintOpen;
+            this.syncDock();
+          });
+          secTools.appendChild(dictToggleBtn);
+
+          const dictMaintWrap = document.createElement('div');
+          dictMaintWrap.id = 'agy-dict-maint-wrap';
+          Object.assign(dictMaintWrap.style, {
+            display: 'none',
+            flexDirection: 'column',
+            gap: '6px',
+          });
+
           const dictBtnRow = document.createElement('div');
           Object.assign(dictBtnRow.style, {
             display: 'grid',
@@ -2638,7 +3262,7 @@
             display: 'none',
             flexDirection: 'column',
             gap: '5px',
-            maxHeight: '150px',
+            maxHeight: '140px',
             overflowY: 'auto',
             paddingRight: '2px',
           });
@@ -2666,7 +3290,7 @@
             }
           });
 
-          const btnScanMissing = makeActionBtn('agy-scan-missing', '🔍 扫描漏词', async (b) => {
+          const btnScanMissing = makeActionBtn('agy-scan-missing', '🔍 扫描漏词', async () => {
             const items = this.scanUntranslated();
             dictStatus.style.display = 'block';
             dictStatus.textContent = `当前页扫出 ${items.length} 条疑似漏词（已导出 dict/untranslated.json）`;
@@ -2700,10 +3324,7 @@
                 whiteSpace: 'nowrap',
               });
               const editRow = document.createElement('div');
-              Object.assign(editRow.style, {
-                display: 'flex',
-                gap: '4px',
-              });
+              Object.assign(editRow.style, { display: 'flex', gap: '4px' });
               const inp = document.createElement('input');
               inp.type = 'text';
               inp.placeholder = '输入中文译文...';
@@ -2759,9 +3380,10 @@
 
           dictBtnRow.appendChild(btnSyncDict);
           dictBtnRow.appendChild(btnScanMissing);
-          secGen.appendChild(dictBtnRow);
-          secGen.appendChild(dictStatus);
-          secGen.appendChild(missingList);
+          dictMaintWrap.appendChild(dictBtnRow);
+          dictMaintWrap.appendChild(dictStatus);
+          dictMaintWrap.appendChild(missingList);
+          secTools.appendChild(dictMaintWrap);
 
           const foot = document.createElement('div');
           foot.textContent = '无侵入插件模式 · Antigravity 更新自动保留';
@@ -2771,8 +3393,215 @@
             paddingTop: '4px',
             borderTop: '1px solid rgba(255,255,255,0.08)',
           });
-          secGen.appendChild(foot);
-          panel.appendChild(secGen);
+          secTools.appendChild(foot);
+          panel.appendChild(secTools);
+
+          // === TAB 3: 账号（轻量多账号切换，凭据仅存 macOS 钥匙串） ===
+          const secAccount = document.createElement('div');
+          secAccount.id = 'agy-sec-account';
+          Object.assign(secAccount.style, { display: 'none', flexDirection: 'column', gap: '8px' });
+
+          const curCard = document.createElement('div');
+          Object.assign(curCard.style, {
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '7px',
+            padding: '8px 9px',
+            borderRadius: '9px',
+            background: 'rgba(255, 255, 255, 0.05)',
+            border: '1px solid rgba(255, 255, 255, 0.1)',
+          });
+          const curHdr = document.createElement('div');
+          Object.assign(curHdr.style, {
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '6px',
+          });
+          const curLabel = document.createElement('span');
+          curLabel.textContent = '当前登录';
+          Object.assign(curLabel.style, { fontSize: '10px', color: '#94a3b8', fontWeight: '600' });
+          const curTag = document.createElement('span');
+          curTag.id = 'agy-acc-cur-tag';
+          Object.assign(curTag.style, {
+            display: 'none',
+            padding: '1px 6px',
+            fontSize: '9.5px',
+            fontWeight: '600',
+            borderRadius: '999px',
+          });
+          curHdr.appendChild(curLabel);
+          curHdr.appendChild(curTag);
+
+          const curTitle = document.createElement('div');
+          curTitle.id = 'agy-acc-cur-title';
+          curTitle.textContent = '正在读取钥匙串状态...';
+          Object.assign(curTitle.style, {
+            fontSize: '11.5px',
+            fontWeight: '600',
+            color: '#f8fafc',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          });
+
+          const aliasInput = document.createElement('input');
+          aliasInput.id = 'agy-acc-alias-input';
+          aliasInput.type = 'text';
+          aliasInput.maxLength = 32;
+          aliasInput.placeholder = '输入别名，如：主号（可选）';
+          Object.assign(aliasInput.style, {
+            width: '100%',
+            boxSizing: 'border-box',
+            padding: '4px 7px',
+            fontSize: '11px',
+            borderRadius: '6px',
+            border: '1px solid rgba(255, 255, 255, 0.14)',
+            background: 'rgba(15, 23, 32, 0.72)',
+            color: '#f8fafc',
+            outline: 'none',
+          });
+          aliasInput.addEventListener('click', (e) => e.stopPropagation());
+          aliasInput.addEventListener('keydown', (e) => e.stopPropagation());
+
+          const accBtnRow = document.createElement('div');
+          Object.assign(accBtnRow.style, {
+            display: 'grid',
+            gridTemplateColumns: '1fr 1fr',
+            gap: '6px',
+          });
+          const btnSaveCur = makeActionBtn('agy-acc-save', '保存/更新当前', async (b) => {
+            if (this.busyAction) return;
+            this.busyAction = true;
+            this.accountError = '';
+            b.textContent = '保存中...';
+            try {
+              const res = await this.apiPost('/accounts/save-current', {
+                alias: aliasInput.value.trim(),
+              });
+              if (res?.ok) {
+                this.accountsData = res;
+                aliasInput.value = '';
+                this.accountNotice = `已存档「${res.savedAccount?.alias || res.savedAccount?.email || '当前账号'}」`;
+              } else {
+                this.accountNotice = '';
+                this.accountError = res?.error || '保存当前账号失败';
+              }
+            } catch (err) {
+              this.accountNotice = '';
+              this.accountError = `保存失败：${err.message}`;
+            } finally {
+              b.textContent = '保存/更新当前';
+              this.busyAction = false;
+              this.renderAccountsUI();
+            }
+          });
+          const btnAddNew = makeActionBtn('agy-acc-add-new', '+ 登录新号', async () => {
+            if (this.confirmActionKey !== 'add-new') {
+              this.setConfirmAction('add-new');
+              this.renderAccountsUI();
+              return;
+            }
+            this.setConfirmAction(null);
+            this.accountError = '';
+            this.accountNotice = '正在备份当前账号并重启至登录页...';
+            this.renderAccountsUI();
+            try {
+              const res = await this.apiPost('/accounts/add-new', {});
+              if (!res?.ok) {
+                this.accountNotice = '';
+                this.accountError = res?.error || '启动新号登录失败';
+                this.renderAccountsUI();
+              }
+            } catch (err) {
+              this.accountNotice = '';
+              this.accountError = `操作失败：${err.message}`;
+              this.renderAccountsUI();
+            }
+          });
+          Object.assign(btnAddNew.style, {
+            background: 'rgba(255, 255, 255, 0.07)',
+            borderColor: 'rgba(255, 255, 255, 0.14)',
+            color: '#e2e8f0',
+          });
+          accBtnRow.appendChild(btnSaveCur);
+          accBtnRow.appendChild(btnAddNew);
+
+          curCard.appendChild(curHdr);
+          curCard.appendChild(curTitle);
+          curCard.appendChild(aliasInput);
+          curCard.appendChild(accBtnRow);
+          secAccount.appendChild(curCard);
+
+          const accBanner = document.createElement('div');
+          accBanner.id = 'agy-acc-banner';
+          Object.assign(accBanner.style, {
+            display: 'none',
+            padding: '5px 8px',
+            borderRadius: '6px',
+            border: '1px solid rgba(96, 165, 250, 0.38)',
+            background: 'rgba(59, 130, 246, 0.16)',
+            color: '#bfdbfe',
+            fontSize: '10.5px',
+            lineHeight: '1.4',
+          });
+          secAccount.appendChild(accBanner);
+
+          const savedHdr = document.createElement('div');
+          Object.assign(savedHdr.style, {
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+          });
+          const savedLbl = document.createElement('span');
+          savedLbl.textContent = '已保存账号';
+          Object.assign(savedLbl.style, { fontSize: '10px', fontWeight: '600', color: '#94a3b8' });
+          const refreshAccBtn = document.createElement('button');
+          refreshAccBtn.type = 'button';
+          refreshAccBtn.textContent = '↻ 刷新';
+          Object.assign(refreshAccBtn.style, {
+            padding: '1px 6px',
+            fontSize: '10px',
+            borderRadius: '5px',
+            border: '1px solid rgba(255,255,255,0.12)',
+            background: 'transparent',
+            color: '#93c5fd',
+            cursor: 'pointer',
+          });
+          refreshAccBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            this.accountNotice = '';
+            this.accountError = '';
+            this.fetchAccounts(true, true);
+          });
+          savedHdr.appendChild(savedLbl);
+          savedHdr.appendChild(refreshAccBtn);
+          secAccount.appendChild(savedHdr);
+
+          const accountList = document.createElement('div');
+          accountList.id = 'agy-account-list';
+          Object.assign(accountList.style, {
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '5px',
+            maxHeight: '210px',
+            overflowY: 'auto',
+            paddingRight: '2px',
+          });
+          secAccount.appendChild(accountList);
+
+          const accHint = document.createElement('div');
+          accHint.textContent =
+            '切换账号前会自动备份当前凭据，并重启 Antigravity 生效（凭据仅存 macOS 钥匙串）。';
+          Object.assign(accHint.style, {
+            fontSize: '10px',
+            color: '#94a3b8',
+            lineHeight: '1.4',
+            paddingTop: '4px',
+            borderTop: '1px solid rgba(255,255,255,0.08)',
+          });
+          secAccount.appendChild(accHint);
+          panel.appendChild(secAccount);
 
           // 底部胶囊栏（按住任意处拖动可自由移动位置并自动记忆）
           const bar = document.createElement('div');
@@ -3059,7 +3888,7 @@
             e.stopPropagation();
             if (suppressClick) return;
             updateDockDirection();
-            this.activeTab = 'gen';
+            this.activeTab = 'tools';
             this.panelOpen = true;
             this.fetchTokenUsage(true);
             this.syncDock();
@@ -3107,6 +3936,10 @@
             window.removeEventListener('pointercancel', endDrag);
             window.removeEventListener('resize', onResize);
             document.removeEventListener('click', onDocClick);
+            if (this.confirmTimer) {
+              clearTimeout(this.confirmTimer);
+              this.confirmTimer = null;
+            }
           };
 
           bar.appendChild(dragGrip);
@@ -3134,10 +3967,16 @@
         const quickLang = document.getElementById('agy-quick-lang');
         if (quickLang) quickLang.textContent = this.locale === 'en' ? 'EN' : '中';
 
+        if (this.activeTab === 'theme' || this.activeTab === 'fx') this.activeTab = 'look';
+        if (this.activeTab === 'gen') this.activeTab = 'tools';
+        if (!['look', 'bg', 'tools', 'account'].includes(this.activeTab)) {
+          this.activeTab = 'look';
+        }
+
         const panelEl = document.getElementById('agy-zh-panel');
         if (panelEl) panelEl.style.display = this.panelOpen ? 'flex' : 'none';
 
-        for (const key of ['theme', 'bg', 'fx', 'gen']) {
+        for (const key of ['look', 'bg', 'tools', 'account']) {
           const tb = document.getElementById(`agy-tab-${key}`);
           const sec = document.getElementById(`agy-sec-${key}`);
           const active = this.activeTab === key;
@@ -3146,6 +3985,15 @@
             tb.style.color = active ? '#ffffff' : '#94a3b8';
           }
           if (sec) sec.style.display = active ? 'flex' : 'none';
+        }
+
+        const dictToggle = document.getElementById('agy-dict-toggle');
+        const dictWrap = document.getElementById('agy-dict-maint-wrap');
+        if (dictToggle) {
+          dictToggle.textContent = this.dictMaintOpen ? '词库维护（同步 / 扫漏） ▾' : '词库维护（同步 / 扫漏） ▸';
+        }
+        if (dictWrap) {
+          dictWrap.style.display = this.dictMaintOpen ? 'flex' : 'none';
         }
 
         for (const key of [
@@ -3219,6 +4067,10 @@
         this.renderMediaList();
         this.renderTokenUsageUI();
         this.fetchTokenUsage(false);
+        this.renderAccountsUI();
+        if (this.panelOpen) {
+          this.fetchAccounts(false);
+        }
         if (typeof dock.clampInViewport === 'function') {
           requestAnimationFrame(() => dock.clampInViewport());
         }

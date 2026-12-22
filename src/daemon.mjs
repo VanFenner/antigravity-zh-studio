@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CdpClient, discoverCdpPort, listTargets } from './cdp.mjs';
+import { createAccountManager } from './accounts.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(__dirname, '..');
@@ -106,7 +107,18 @@ export function loadConfig() {
 export function saveConfig(next) {
   const current = loadConfig();
   const merged = { ...current, ...next };
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(merged, null, 2) + '\n', 'utf8');
+  const tmpFile = `${CONFIG_FILE}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.writeFileSync(tmpFile, JSON.stringify(merged, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmpFile, CONFIG_FILE);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
   return merged;
 }
 
@@ -1107,6 +1119,133 @@ export function startMediaServer(port = 9223) {
       return;
     }
 
+    // 0.8 多账号管理与切换（仅元信息落盘，凭据仅存 macOS 系统钥匙串）
+    if (urlPath === '/accounts' && req.method === 'GET') {
+      try {
+        const allowInteraction = parsedUrl.searchParams.get('interactive') === '1';
+        const result = accountManager.getStatus({ allowInteraction });
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify(result));
+      } catch (err) {
+        res.writeHead(500, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+      return;
+    }
+
+    if (urlPath === '/accounts/save-current' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody(req);
+        const result = accountManager.saveCurrent({ alias: body?.alias || '' });
+        res.writeHead(result.ok ? 200 : 400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify(result));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+      return;
+    }
+
+    if (urlPath === '/accounts/rename' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody(req);
+        const result = accountManager.renameAccount({ id: body?.id, alias: body?.alias });
+        res.writeHead(result.ok ? 200 : 400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify(result));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+      return;
+    }
+
+    if (urlPath === '/accounts/remove' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody(req);
+        const result = accountManager.removeAccount({ id: body?.id });
+        res.writeHead(result.ok ? 200 : 400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify(result));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+      return;
+    }
+
+    if (urlPath === '/accounts/switch' && req.method === 'POST') {
+      try {
+        if (accountManager.isSwitching()) {
+          res.writeHead(409, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+          res.end(JSON.stringify({ ok: false, error: '正在切换账号，请稍候' }));
+          return;
+        }
+        const body = await readJsonBody(req);
+        const id = typeof body?.id === 'string' ? body.id.trim() : '';
+        const check = accountManager.validateSwitchTarget(id);
+        if (!check.ok) {
+          res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+          res.end(JSON.stringify(check));
+          return;
+        }
+        const backupRes = accountManager.backupCurrentBeforeAction();
+        if (!backupRes.ok) {
+          res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+          res.end(JSON.stringify(backupRes));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify({ ok: true, switching: true, id }));
+        setTimeout(() => {
+          accountManager.switchTo({ id, relaunch: true, skipBackup: true }).then((result) => {
+            if (!result.ok) {
+              console.error('[agy-zh] 切换账号失败:', result.error);
+            } else {
+              console.log(`[agy-zh] 已切换账号至 ${result.switchedTo?.alias || result.switchedTo?.email || id}`);
+            }
+          }).catch((err) => {
+            console.error('[agy-zh] 切换账号异常:', err);
+          });
+        }, 150);
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+      return;
+    }
+
+    if (urlPath === '/accounts/add-new' && req.method === 'POST') {
+      try {
+        if (accountManager.isSwitching()) {
+          res.writeHead(409, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+          res.end(JSON.stringify({ ok: false, error: '正在切换账号，请稍候' }));
+          return;
+        }
+        const backupRes = accountManager.backupCurrentBeforeAction();
+        if (!backupRes.ok) {
+          res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+          res.end(JSON.stringify(backupRes));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify({ ok: true, switching: true }));
+        setTimeout(() => {
+          accountManager.addNewAccount({ relaunch: true, skipBackup: true }).then((result) => {
+            if (!result.ok) {
+              console.error('[agy-zh] 添加新账号重置登录态失败:', result.error);
+            } else {
+              console.log('[agy-zh] 已备份当前账号并重启 Antigravity 至登录页');
+            }
+          }).catch((err) => {
+            console.error('[agy-zh] 添加新账号异常:', err);
+          });
+        }, 150);
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+      return;
+    }
+
     // 1. 获取媒体库列表
     if (urlPath === '/media-list' && req.method === 'GET') {
       const config = loadConfig();
@@ -1313,6 +1452,21 @@ export function startMediaServer(port = 9223) {
       const contentType = getContentType(targetPath);
       const range = req.headers.range;
 
+      const pipeFileStream = (stream) => {
+        stream.on('error', () => {
+          if (!res.headersSent) {
+            res.writeHead(500);
+            res.end();
+          } else {
+            res.destroy();
+          }
+        });
+        res.on('close', () => {
+          if (!stream.destroyed) stream.destroy();
+        });
+        stream.pipe(res);
+      };
+
       if (range) {
         const match = range.match(/bytes=(\d*)-(\d*)/);
         const start = match && match[1] ? Number.parseInt(match[1], 10) : 0;
@@ -1332,7 +1486,7 @@ export function startMediaServer(port = 9223) {
           'Content-Type': contentType,
           'Cache-Control': 'no-cache',
         });
-        fs.createReadStream(targetPath, { start, end }).pipe(res);
+        pipeFileStream(fs.createReadStream(targetPath, { start, end }));
       } else {
         res.writeHead(200, {
           'Content-Length': total,
@@ -1340,7 +1494,7 @@ export function startMediaServer(port = 9223) {
           'Content-Type': contentType,
           'Cache-Control': 'no-cache',
         });
-        fs.createReadStream(targetPath).pipe(res);
+        pipeFileStream(fs.createReadStream(targetPath));
       }
       return;
     }
@@ -1392,7 +1546,7 @@ export async function injectOnce(port) {
     return { ok: false, reason: 'no-cdp-port', injected: 0 };
   }
 
-  const targets = await listTargets(cdpPort);
+  const targets = await listTargets(cdpPort, config.mediaPort || 9223);
   const dict = loadMergedDict();
   const expr = buildInjectionExpression(config, dict);
   let injected = 0;
@@ -1454,6 +1608,63 @@ function findMainAntigravityProcess() {
   return null;
 }
 
+export async function quitAntigravity({ timeoutMs = 10000 } = {}) {
+  const initial = findMainAntigravityProcess();
+  if (!initial) return { ok: true, alreadyStopped: true };
+
+  try {
+    spawnSync('osascript', ['-e', 'tell application "Antigravity" to quit'], {
+      stdio: 'ignore',
+      timeout: 3000,
+    });
+  } catch {
+    // fallback to SIGTERM below
+  }
+
+  const startAt = Date.now();
+  let sentTerm = false;
+  while (Date.now() - startAt < timeoutMs) {
+    const proc = findMainAntigravityProcess();
+    if (!proc) return { ok: true };
+    if (!sentTerm && Date.now() - startAt >= 2500) {
+      sentTerm = true;
+      try {
+        process.kill(proc.pid, 'SIGTERM');
+      } catch {
+        // ignore if already gone
+      }
+    }
+    await sleep(250);
+  }
+
+  if (!findMainAntigravityProcess()) return { ok: true };
+  return {
+    ok: false,
+    error: 'Antigravity 未能在规定时间内退出，已取消切换以防凭据损坏',
+  };
+}
+
+export function launchAntigravity(cdpPort = 9222) {
+  const port = Number(cdpPort) || 9222;
+  const child = spawn(
+    'open',
+    ['-a', '/Applications/Antigravity.app', '--args', `--remote-debugging-port=${port}`],
+    {
+      detached: true,
+      stdio: 'ignore',
+    }
+  );
+  child.unref();
+  return { ok: true, port };
+}
+
+export const accountManager = createAccountManager({
+  lifecycle: {
+    quitAntigravity,
+    launchAntigravity: () => launchAntigravity(loadConfig().cdpPort || 9222),
+  },
+});
+
 async function tryAutoRelaunchWithCdp(cdpPort) {
   const proc = findMainAntigravityProcess();
   if (!proc || proc.hasCdp) return false;
@@ -1478,44 +1689,68 @@ async function tryAutoRelaunchWithCdp(cdpPort) {
     return false;
   }
 
-  const child = spawn(
-    'open',
-    ['-a', '/Applications/Antigravity.app', '--args', `--remote-debugging-port=${cdpPort}`],
-    {
-      detached: true,
-      stdio: 'ignore',
-    }
-  );
-  child.unref();
+  launchAntigravity(cdpPort);
   return true;
 }
 
 export async function runDaemon() {
   const clients = new Map();
   let dirty = true;
+  let cachedExpr = null;
   let lastRelaunchAt = 0;
 
   const markDirty = () => {
     dirty = true;
+    cachedExpr = null;
   };
 
+  const getLatestExpr = () => {
+    if (!cachedExpr) {
+      const cfg = loadConfig();
+      const dict = loadMergedDict();
+      cachedExpr = buildInjectionExpression(cfg, dict);
+    }
+    return cachedExpr;
+  };
+
+  const WATCHED_DICT_FILES = new Set([
+    'config.json',
+    'base.zh-CN.json',
+    'custom.zh-CN.json',
+    'custom.css',
+  ]);
   if (fs.existsSync(DICT_DIR)) {
-    fs.watch(DICT_DIR, { persistent: false }, () => {
-      markDirty();
+    fs.watch(DICT_DIR, { persistent: false }, (_event, filename) => {
+      if (!filename || WATCHED_DICT_FILES.has(String(filename))) {
+        markDirty();
+      }
     });
   }
-  if (fs.existsSync(INJECTOR_FILE)) {
-    fs.watch(INJECTOR_FILE, { persistent: false }, () => {
-      markDirty();
+  const srcDir = path.dirname(INJECTOR_FILE);
+  const injectorBase = path.basename(INJECTOR_FILE);
+  if (fs.existsSync(srcDir)) {
+    fs.watch(srcDir, { persistent: false }, (_event, filename) => {
+      if (!filename || String(filename) === injectorBase) {
+        markDirty();
+      }
     });
   }
 
   const initialConfig = loadConfig();
   const mediaServer = startMediaServer(initialConfig.mediaPort || 9223);
 
+  const disposeEntry = (entry) => {
+    if (!entry) return;
+    if (entry.navTimer) {
+      clearTimeout(entry.navTimer);
+      entry.navTimer = null;
+    }
+    entry.client.close();
+  };
+
   const cleanupAll = () => {
     for (const entry of clients.values()) {
-      entry.client.close();
+      disposeEntry(entry);
     }
     clients.clear();
   };
@@ -1540,7 +1775,7 @@ export async function runDaemon() {
     if (!port) {
       cleanupAll();
       const now = Date.now();
-      if (config.autoRelaunchCdp && now - lastRelaunchAt > 60000) {
+      if (config.autoRelaunchCdp && !accountManager.isSwitching() && now - lastRelaunchAt > 60000) {
         const relaunched = await tryAutoRelaunchWithCdp(config.cdpPort);
         if (relaunched) {
           lastRelaunchAt = now;
@@ -1552,7 +1787,7 @@ export async function runDaemon() {
 
     let targets = [];
     try {
-      targets = await listTargets(port);
+      targets = await listTargets(port, config.mediaPort || 9223);
     } catch {
       cleanupAll();
       await sleep(config.pollIntervalMs);
@@ -1561,54 +1796,55 @@ export async function runDaemon() {
 
     const activeIds = new Set(targets.map((t) => t.id));
     for (const [id, entry] of clients.entries()) {
-      if (!activeIds.has(id)) {
-        entry.client.close();
+      if (!activeIds.has(id) || !entry.client.isOpen()) {
+        disposeEntry(entry);
         clients.delete(id);
       }
     }
 
-    let dict = null;
-    let expr = null;
-    const getExpr = () => {
-      if (!expr) {
-        dict = loadMergedDict();
-        expr = buildInjectionExpression(config, dict);
-      }
-      return expr;
-    };
+    const shouldReinject = dirty;
+    if (shouldReinject) {
+      cachedExpr = null;
+      dirty = false;
+    }
 
     for (const target of targets) {
       if (!clients.has(target.id)) {
         const client = new CdpClient(target.webSocketDebuggerUrl);
+        const entry = { client, url: target.url, navTimer: null };
         try {
           await client.connect();
           await client.send('Page.enable').catch(() => {});
           await client.send('Runtime.enable').catch(() => {});
-          client.onEvent((method) => {
-            if (
-              method === 'Page.frameNavigated' ||
-              method === 'Runtime.executionContextCreated'
-            ) {
-              client.evaluate(getExpr()).catch(() => {});
-            }
+          client.onEvent((method, params) => {
+            const isTopNav = method === 'Page.frameNavigated' && !params?.frame?.parentId;
+            const isMainCtx =
+              method === 'Runtime.executionContextCreated' &&
+              params?.context?.auxData?.isDefault !== false;
+            if (!isTopNav && !isMainCtx) return;
+            if (entry.navTimer) clearTimeout(entry.navTimer);
+            entry.navTimer = setTimeout(() => {
+              entry.navTimer = null;
+              if (!client.isOpen()) return;
+              client.evaluate(getLatestExpr()).catch(() => {});
+            }, 250);
           });
-          await client.evaluate(getExpr());
-          clients.set(target.id, { client, url: target.url });
+          await client.evaluate(getLatestExpr());
+          clients.set(target.id, entry);
         } catch {
-          client.close();
+          disposeEntry(entry);
         }
-      } else if (dirty) {
+      } else if (shouldReinject) {
         const entry = clients.get(target.id);
         try {
-          await entry.client.evaluate(getExpr());
+          await entry.client.evaluate(getLatestExpr());
         } catch {
-          entry.client.close();
+          disposeEntry(entry);
           clients.delete(target.id);
         }
       }
     }
 
-    dirty = false;
     await sleep(config.pollIntervalMs);
   }
 }

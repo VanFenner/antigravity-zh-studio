@@ -23,8 +23,13 @@
      - 第 1 页：累计总 Token + 非缓存输入 / 模型输出 / 缓存读取 / 缓存命中率；
      - 第 2 页：今日与近 7 天消耗统计；
      - 第 3 页：Top 5 模型消耗排行。
-6. **可拖拽悬浮控制中心**
-   - 悬浮标（`⋮⋮ 中 | ⚙`）支持全屏自由拖拽并自动记忆位置，面板根据所在象限自适应展开方向。
+6. **轻量多账号切换（macOS 钥匙串隔离）**
+   - 仅做账号存档、别名重命名、一键切换与「+ 登录新号」，不抓取内部额度、不做自动切号；
+   - 元数据仅存 `dict/accounts.json`（已 gitignore，不含任何 token 明文），真实登录凭据保存在 macOS 系统钥匙串独立条目；
+   - 切号前自动备份当前登录，严格遵循「先退出 Antigravity → 写入目标钥匙串槽位（兼容 `antigravity` / `antigravity-unified`）→ 清理残留 → 重启」时序。
+7. **可拖拽悬浮控制中心（4 栏重组）**
+   - 悬浮标（`⋮⋮ 中 | Token | ⚙`）支持全屏自由拖拽并自动记忆位置，面板根据所在象限自适应展开方向；
+   - 面板升级为 `312px` 宽 + 顶部账号状态栏 + **外观 / 背景 / 效率 / 账号** 4 个职责清晰的分栏。
 
 ## 快速开始
 
@@ -57,6 +62,10 @@ node cli.mjs install
 | `node cli.mjs fx on` / `off` | 开启 / 关闭粒子与鼠标交互特效 |
 | `node cli.mjs video <路径\|off>` | 设置本地动态视频壁纸或关闭 |
 | `node cli.mjs opacity <0.02~0.8>` | 调节背景透明度 |
+| `node cli.mjs account list` | 查看当前登录与已保存账号 |
+| `node cli.mjs account save [别名]` | 备份/更新当前登录凭据到钥匙串 |
+| `node cli.mjs account switch <id\|别名>` | 备份当前号并切换重启至目标账号 |
+| `node cli.mjs account add-new` | 备份当前号并清空登录态重启至登录页 |
 | `node cli.mjs uninstall` | 卸载 macOS 后台守护并恢复英文原版 |
 
 ## 参考与致谢
