@@ -1,0 +1,14 @@
+{
+  "_comment": "各模型参考公开 API 单价（USD / 1M tokens），用于本地估算等价费用与缓存节省金额",
+  "rules": [
+    { "match": "opus", "input": 15.0, "output": 75.0, "cacheRead": 1.5 },
+    { "match": "sonnet", "input": 3.0, "output": 15.0, "cacheRead": 0.3 },
+    { "match": "haiku", "input": 0.8, "output": 4.0, "cacheRead": 0.08 },
+    { "match": "flash", "input": 0.3, "output": 2.5, "cacheRead": 0.075 },
+    { "match": "neon", "input": 0.3, "output": 2.5, "cacheRead": 0.075 },
+    { "match": "pro", "input": 1.25, "output": 10.0, "cacheRead": 0.3125 },
+    { "match": "hydrogen", "input": 1.25, "output": 10.0, "cacheRead": 0.3125 },
+    { "match": "carbon", "input": 1.25, "output": 10.0, "cacheRead": 0.3125 }
+  ],
+  "default": { "input": 1.0, "output": 4.0, "cacheRead": 0.25 }
+}

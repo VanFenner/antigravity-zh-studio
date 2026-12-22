@@ -4,7 +4,7 @@
  */
 (function initAntigravityZhPlugin(payload) {
   const GLOBAL_KEY = '__AGY_ZH_PLUGIN__';
-  const VERSION = 20;
+  const VERSION = 21;
   const SKIP_TAGS = new Set([
     'SCRIPT',
     'STYLE',
@@ -190,7 +190,7 @@
       },
 
       setTokenPage(nextPage) {
-        const total = 3;
+        const total = 4;
         this.tokenPage = ((nextPage % total) + total) % total;
         this.renderTokenUsageUI();
       },
@@ -220,10 +220,11 @@
           return;
         }
 
-        const pageTitles = ['总 Token 消耗', '今日与近 7 天', '模型消耗排行'];
+        const pageTitles = ['总 Token 消耗', '今日与近 7 天', '等价账单 & 7日趋势', '模型消耗排行'];
         const page = this.tokenPage || 0;
         const hitPct = ((data.cacheHitRate || 0) * 100).toFixed(1);
         const fmt = (n) => this.formatCompactTokens(n);
+        const fmtUsd = (v) => `$${(Number(v) || 0).toFixed(2)}`;
 
         let bodyHtml = '';
         if (page === 0) {
@@ -277,6 +278,43 @@
               </div>
             </div>
           `;
+        } else if (page === 2) {
+          const cost = data.cost || { totalUsd: 0, todayUsd: 0, window7dUsd: 0, cacheSavedUsd: 0 };
+          const daily = Array.isArray(data.daily7d) ? data.daily7d : [];
+          const maxDay = Math.max(1, ...daily.map((d) => d.allTokens || 0));
+          const barsHtml = daily
+            .map((d, idx) => {
+              const hPct = d.allTokens > 0 ? Math.max(12, Math.round((d.allTokens / maxDay) * 100)) : 4;
+              const isToday = idx === daily.length - 1;
+              const bg = isToday
+                ? 'linear-gradient(180deg,#34d399,#10b981)'
+                : d.allTokens > 0
+                  ? 'linear-gradient(180deg,#60a5fa,#6366f1)'
+                  : 'rgba(148,163,184,0.22)';
+              const tip = `${d.date} · 总计 ${fmt(d.allTokens)} · 约 ${fmtUsd(d.costUsd)} · ${d.requests} 次`;
+              return `
+                <div title="${tip}" style="flex:1;display:flex;flex-direction:column;align-items:center;gap:3px;min-width:0;">
+                  <div style="width:100%;height:46px;display:flex;align-items:flex-end;justify-content:center;">
+                    <div style="width:72%;height:${hPct}%;border-radius:3px 3px 1px 1px;background:${bg};transition:height 0.2s ease;"></div>
+                  </div>
+                  <span style="font-size:8.5px;color:${isToday ? '#6ee7b7' : '#94a3b8'};">${(d.label || '').slice(3)}</span>
+                </div>
+              `;
+            })
+            .join('');
+          bodyHtml = `
+            <div style="display:flex;justify-content:space-between;align-items:baseline;margin-top:4px;">
+              <div style="font-size:17px;font-weight:700;color:#fbbf24;">${fmtUsd(cost.totalUsd)}</div>
+              <div style="font-size:9.5px;color:#34d399;">缓存约省 ${fmtUsd(cost.cacheSavedUsd)}</div>
+            </div>
+            <div style="display:flex;justify-content:space-between;font-size:9.5px;color:#94a3b8;margin-top:2px;">
+              <span>今日约 ${fmtUsd(cost.todayUsd)}</span>
+              <span>近 7 天约 ${fmtUsd(cost.window7dUsd)}</span>
+            </div>
+            <div style="display:flex;align-items:flex-end;gap:4px;margin-top:7px;padding:6px 6px 4px;border-radius:7px;background:rgba(255,255,255,0.035);">
+              ${barsHtml || '<div style="width:100%;text-align:center;font-size:10px;color:#94a3b8;">暂无近 7 天数据</div>'}
+            </div>
+          `;
         } else {
           const topModels = (data.models || []).slice(0, 5);
           const maxVal = Math.max(1, topModels[0]?.allTokens || topModels[0]?.realTokens || 1);
@@ -304,7 +342,7 @@
           bodyHtml = `<div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">${rowsHtml}</div>`;
         }
 
-        const dotsHtml = [0, 1, 2]
+        const dotsHtml = [0, 1, 2, 3]
           .map(
             (i) =>
               `<button type="button" data-agy-tp="${i}" style="width:${i === page ? '14px' : '5px'};height:5px;border-radius:999px;border:none;padding:0;cursor:pointer;background:${i === page ? '#60a5fa' : 'rgba(148,163,184,0.4)'};transition:all 0.16s ease;"></button>`

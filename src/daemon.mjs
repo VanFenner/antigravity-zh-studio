@@ -13,6 +13,7 @@ export const CONFIG_FILE = path.join(DICT_DIR, 'config.json');
 export const BASE_DICT_FILE = path.join(DICT_DIR, 'base.zh-CN.json');
 export const CUSTOM_DICT_FILE = path.join(DICT_DIR, 'custom.zh-CN.json');
 export const UNTRANSLATED_FILE = path.join(DICT_DIR, 'untranslated.json');
+export const PRICING_FILE = path.join(DICT_DIR, 'pricing.json');
 export const CUSTOM_CSS_FILE = path.join(DICT_DIR, 'custom.css');
 export const INJECTOR_FILE = path.join(__dirname, 'injector.js');
 export const OPS_HTML_FILE = path.join(__dirname, 'ops.html');
@@ -352,8 +353,63 @@ function parseTranscriptUsageRows(logPath, mtimeMs, size) {
   return rows;
 }
 
+function loadPricingConfig() {
+  const fallback = {
+    rules: [
+      { match: 'opus', input: 15.0, output: 75.0, cacheRead: 1.5 },
+      { match: 'sonnet', input: 3.0, output: 15.0, cacheRead: 0.3 },
+      { match: 'haiku', input: 0.8, output: 4.0, cacheRead: 0.08 },
+      { match: 'flash', input: 0.3, output: 2.5, cacheRead: 0.075 },
+      { match: 'neon', input: 0.3, output: 2.5, cacheRead: 0.075 },
+      { match: 'pro', input: 1.25, output: 10.0, cacheRead: 0.3125 },
+      { match: 'hydrogen', input: 1.25, output: 10.0, cacheRead: 0.3125 },
+      { match: 'carbon', input: 1.25, output: 10.0, cacheRead: 0.3125 },
+    ],
+    default: { input: 1.0, output: 4.0, cacheRead: 0.25 },
+  };
+  try {
+    if (fs.existsSync(PRICING_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(PRICING_FILE, 'utf8'));
+      if (Array.isArray(parsed.rules) && parsed.default) return parsed;
+    }
+  } catch {
+    // fallback to built-in pricing
+  }
+  return fallback;
+}
+
+function getModelPricingPerMillion(modelName, pricingCfg) {
+  const m = String(modelName || '').toLowerCase();
+  for (const rule of pricingCfg.rules || []) {
+    if (rule.match && m.includes(String(rule.match).toLowerCase())) {
+      return rule;
+    }
+  }
+  return pricingCfg.default || { input: 1.0, output: 4.0, cacheRead: 0.25 };
+}
+
+function calcRowCostUsd(row, pricingCfg) {
+  const p = getModelPricingPerMillion(row.model, pricingCfg);
+  const actual =
+    (row.inputTokens * p.input +
+      row.outputTokens * p.output +
+      row.cacheReadTokens * p.cacheRead) /
+    1_000_000;
+  const saved = (row.cacheReadTokens * Math.max(0, p.input - p.cacheRead)) / 1_000_000;
+  return { actual, saved };
+}
+
+function formatLocalDayKey(ts) {
+  const d = new Date(ts);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
 export function readTokenUsageSummary() {
   const now = Date.now();
+  const pricingCfg = loadPricingConfig();
   const todayDate = new Date(now);
   todayDate.setHours(0, 0, 0, 0);
   const todayStart = todayDate.getTime();
@@ -369,11 +425,28 @@ export function readTokenUsageSummary() {
   let totalCacheReadTokens = 0;
   let totalOutputTokens = 0;
   let totalRealTokens = 0;
+  let totalCostUsd = 0;
+  let cacheSavedUsd = 0;
 
   const modelMap = new Map();
-  const todayWin = { requests: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, realTokens: 0, allTokens: 0 };
+  const todayWin = { requests: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, realTokens: 0, allTokens: 0, costUsd: 0 };
   const win5h = { requests: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, realTokens: 0, oldestTs: null };
-  const win7d = { requests: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, realTokens: 0, allTokens: 0, oldestTs: null };
+  const win7d = { requests: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, realTokens: 0, allTokens: 0, costUsd: 0, oldestTs: null };
+
+  // 初始化近 7 天每日槽位（按本机日期）
+  const dailyMap = new Map();
+  for (let i = 6; i >= 0; i--) {
+    const dayTs = todayStart - i * 86400 * 1000;
+    const key = formatLocalDayKey(dayTs);
+    dailyMap.set(key, {
+      date: key,
+      label: key.slice(5),
+      requests: 0,
+      allTokens: 0,
+      realTokens: 0,
+      costUsd: 0,
+    });
+  }
 
   try {
     if (fs.existsSync(BRAIN_DIR)) {
@@ -415,6 +488,19 @@ export function readTokenUsageSummary() {
           modelMap.set(row.model, m);
 
           const rowAll = row.inputTokens + row.cacheReadTokens + row.outputTokens;
+          const rowCost = calcRowCostUsd(row, pricingCfg);
+          totalCostUsd += rowCost.actual;
+          cacheSavedUsd += rowCost.saved;
+
+          const dayKey = formatLocalDayKey(row.ts);
+          const dayBucket = dailyMap.get(dayKey);
+          if (dayBucket) {
+            dayBucket.requests += 1;
+            dayBucket.allTokens += rowAll;
+            dayBucket.realTokens += row.realTokens;
+            dayBucket.costUsd += rowCost.actual;
+          }
+
           if (row.ts >= todayStart) {
             todayWin.requests += 1;
             todayWin.inputTokens += row.inputTokens;
@@ -422,6 +508,7 @@ export function readTokenUsageSummary() {
             todayWin.outputTokens += row.outputTokens;
             todayWin.realTokens += row.realTokens;
             todayWin.allTokens += rowAll;
+            todayWin.costUsd += rowCost.actual;
           }
           if (row.ts >= fiveHoursAgo) {
             win5h.requests += 1;
@@ -440,6 +527,7 @@ export function readTokenUsageSummary() {
             win7d.outputTokens += row.outputTokens;
             win7d.realTokens += row.realTokens;
             win7d.allTokens += rowAll;
+            win7d.costUsd += rowCost.actual;
             if (win7d.oldestTs === null || row.ts < win7d.oldestTs) {
               win7d.oldestTs = row.ts;
             }
@@ -490,6 +578,16 @@ export function readTokenUsageSummary() {
     totalRealTokens,
     totalAllTokens,
     cacheHitRate,
+    cost: {
+      totalUsd: Number(totalCostUsd.toFixed(2)),
+      todayUsd: Number(todayWin.costUsd.toFixed(2)),
+      window7dUsd: Number(win7d.costUsd.toFixed(2)),
+      cacheSavedUsd: Number(cacheSavedUsd.toFixed(2)),
+    },
+    daily7d: Array.from(dailyMap.values()).map((d) => ({
+      ...d,
+      costUsd: Number(d.costUsd.toFixed(2)),
+    })),
     primaryModel: models[0]?.model || '',
     models,
     today: todayWin,
