@@ -4,3 +4,5 @@ dict/accounts.json
 dict/untranslated.json
 *.log
 node_modules/
+dict/accounts.json.lock/
+dict/accounts.json.*.tmp

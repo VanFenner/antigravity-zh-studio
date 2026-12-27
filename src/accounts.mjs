@@ -155,12 +155,13 @@ export function extractCredentialMeta(bufferOrText) {
   };
 }
 
-function atomicWriteFile(filePath, data, mode = 0o600) {
+function atomicWriteFile(filePath, data, mode = 0o600, beforeCommit) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const tmpPath = `${filePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
   try {
-    fs.writeFileSync(tmpPath, data, { mode });
+    fs.writeFileSync(tmpPath, data, { mode, flag: 'wx', flush: true });
+    beforeCommit?.();
     fs.renameSync(tmpPath, filePath);
   } catch (err) {
     try {
@@ -435,15 +436,11 @@ export function createMacKeychainBackend({ runSpawn = spawnSync, platform = proc
           error: msg ? `读取钥匙串失败：${msg.slice(0, 180)}` : '读取钥匙串失败',
         };
       }
-      const b64 = String(res.stdout || '').trim();
-      if (!b64) return { exists: false, buffer: null };
-      try {
-        const buf = Buffer.from(b64, 'base64');
-        if (buf.length === 0) return { exists: false, buffer: null };
-        return { exists: true, buffer: buf };
-      } catch {
+      const buffer = decodeStrictBase64(res.stdout || '');
+      if (!buffer) {
         return { exists: false, unavailable: true, error: '钥匙串凭据解码失败' };
       }
+      return { exists: true, buffer };
     },
 
     write(service, account, buffer) {
@@ -505,6 +502,46 @@ function defaultAliasFromMeta(meta, existingCount) {
   return `账号 ${existingCount + 1}`;
 }
 
+// The CLI and the background worker can run in separate processes. A lock
+// directory is acquired atomically and contains no account information.
+function accountLockBusy(dir) {
+  const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
+  if (!stat) return false;
+  if (!stat.isDirectory()) return true;
+  const owners = fs.readdirSync(dir);
+  if (owners.length !== 1) return true;
+  const pid = /^([1-9]\d*)-[0-9a-f]{16}$/.exec(owners[0])?.[1];
+  if (!pid) return true;
+  try {
+    process.kill(Number(pid), 0);
+  } catch (error) {
+    if (error.code === 'ESRCH') {
+      // Unique owner name prevents two contenders from clearing a newer lock.
+      fs.unlinkSync(path.join(dir, owners[0]));
+      fs.rmdirSync(dir);
+      return false;
+    }
+  }
+  return true;
+}
+
+function acquireAccountLock(dir) {
+  fs.mkdirSync(path.dirname(dir), { recursive: true, mode: 0o700 });
+  if (accountLockBusy(dir)) return null;
+  const owner = path.join(dir, process.pid + '-' + randomBytes(8).toString('hex'));
+  fs.mkdirSync(dir, { mode: 0o700 });
+  try {
+    fs.writeFileSync(owner, '', { flag: 'wx', mode: 0o600 });
+  } catch (error) {
+    fs.rmdirSync(dir);
+    throw error;
+  }
+  return () => {
+    fs.unlinkSync(owner);
+    fs.rmdirSync(dir);
+  };
+}
+
 export function createAccountManager({
   accountsFile = DEFAULT_ACCOUNTS_FILE,
   home = os.homedir(),
@@ -513,6 +550,32 @@ export function createAccountManager({
   now = () => new Date().toISOString(),
 } = {}) {
   let switching = false;
+  const lockDir = accountsFile + '.lock';
+
+  function isBusy() {
+    try {
+      return switching || accountLockBusy(lockDir);
+    } catch {
+      return true;
+    }
+  }
+
+  function mutate(action, args) {
+    let release;
+    try {
+      release = acquireAccountLock(lockDir);
+    } catch (error) {
+      if (error.code !== 'EEXIST') return { ok: false, error: '无法锁定账号清单，已停止操作' };
+    }
+    if (!release) return { ok: false, error: '正在进行其他账号操作，请稍候' };
+    let result;
+    try {
+      result = action(args);
+    } finally {
+      if (!(result instanceof Promise)) release();
+    }
+    return result instanceof Promise ? result.finally(release) : result;
+  }
 
   const quitAntigravity =
     typeof lifecycle.quitAntigravity === 'function'
@@ -522,6 +585,15 @@ export function createAccountManager({
     typeof lifecycle.launchAntigravity === 'function'
       ? lifecycle.launchAntigravity
       : () => ({ ok: false, error: '未配置 Antigravity 启动器' });
+
+  async function relaunchAfterCommit() {
+    try {
+      if ((await launchAntigravity())?.ok) return { ok: true };
+    } catch {
+      // The session is already committed. Do not repeat the switch on launch failure.
+    }
+    return { ok: false, error: '登录状态已更新，但启动失败，请手动打开 Antigravity' };
+  }
 
   function loadState() {
     try {
@@ -554,7 +626,7 @@ export function createAccountManager({
     }
   }
 
-  function saveState(state) {
+  function saveState(state, beforeCommit) {
     const clean = {
       version: 1,
       activeId: typeof state.activeId === 'string' ? state.activeId : '',
@@ -569,7 +641,7 @@ export function createAccountManager({
         lastUsedAt: a.lastUsedAt || '',
       })),
     };
-    atomicWriteFile(accountsFile, JSON.stringify(clean, null, 2) + '\n', 0o600);
+    atomicWriteFile(accountsFile, JSON.stringify(clean, null, 2) + '\n', 0o600, beforeCommit);
     return clean;
   }
 
@@ -675,6 +747,58 @@ export function createAccountManager({
     };
   }
 
+  function sameBackup(snapshot, value) {
+    if (snapshot.unavailable) return false;
+    return value ? snapshot.buffer?.equals(value) === true : snapshot.exists === false;
+  }
+
+  function restoreItem(service, id, prior, attempted) {
+    // A timeout can occur after macOS has applied a write. Reconcile without a
+    // prompt and never replace an unrelated change made by another application.
+    let current;
+    try {
+      current = keychain.read(service, id, { allowInteraction: false });
+      if (sameBackup(current, prior.buffer)) return true;
+      if (!sameBackup(current, attempted)) return false;
+      return (prior.exists ? keychain.write(service, id, prior.buffer)
+        : keychain.remove(service, id)).ok;
+    } catch {
+      return false;
+    } finally {
+      zeroBuffer(current?.buffer);
+    }
+  }
+
+  // Stage the index first. Credentials and rollback snapshots stay in memory.
+  // Only publish the new index after the corresponding vault change succeeds.
+  function commitVaultChange(state, id, value, creating = false) {
+    const prior = keychain.read(VAULT_SERVICE, id, { allowInteraction: false });
+    let attempted = false;
+    try {
+      if (prior.unavailable || (prior.exists && !prior.buffer?.length)) {
+        return { ok: false, error: '无法读取原账号备份，已保留原记录并停止操作' };
+      }
+      if (creating && prior.exists) {
+        return { ok: false, error: '账号编号已被使用，已取消保存' };
+      }
+      saveState(state, () => {
+        if (sameBackup(prior, value)) return;
+        attempted = true;
+        const result = value ? keychain.write(VAULT_SERVICE, id, value)
+          : keychain.remove(VAULT_SERVICE, id);
+        if (!result.ok) throw new Error('vault mutation failed');
+      });
+      return { ok: true };
+    } catch {
+      if (attempted && !restoreItem(VAULT_SERVICE, id, prior, value)) {
+        return { ok: false, error: '账号操作失败，钥匙串回滚未完成，请先检查备份' };
+      }
+      return { ok: false, error: '账号操作失败，未更新清单，已保留原备份' };
+    } finally {
+      zeroBuffer(prior.buffer);
+    }
+  }
+
   function saveActiveRecord(state, activeCred, { alias = '', automatic = false } = {}) {
     if (activeCred.unavailable) {
       return { ok: false, error: activeCred.error || '无法读取当前钥匙串凭据' };
@@ -704,14 +828,10 @@ export function createAccountManager({
     const ts = now();
     const cleanedAlias = sanitizeAlias(alias);
 
-    if (!record) {
-      const newId = `acc_${randomBytes(6).toString('hex')}`;
-      const writeRes = keychain.write(VAULT_SERVICE, newId, activeCred.buffer);
-      if (!writeRes.ok) {
-        return { ok: false, error: writeRes.error || '保存凭据到钥匙串失败' };
-      }
+    const creating = !record;
+    if (creating) {
       record = {
-        id: newId,
+        id: `acc_${randomBytes(6).toString('hex')}`,
         email: meta.email || '',
         alias: cleanedAlias || defaultAliasFromMeta(meta, state.accounts.length),
         unified: Boolean(activeCred.unified || meta.unified),
@@ -722,10 +842,6 @@ export function createAccountManager({
       };
       state.accounts.push(record);
     } else {
-      const writeRes = keychain.write(VAULT_SERVICE, record.id, activeCred.buffer);
-      if (!writeRes.ok) {
-        return { ok: false, error: writeRes.error || '更新钥匙串凭据备份失败' };
-      }
       if (meta.email) record.email = meta.email;
       if (cleanedAlias) record.alias = cleanedAlias;
       record.unified = Boolean(activeCred.unified || meta.unified);
@@ -735,8 +851,8 @@ export function createAccountManager({
     }
 
     state.activeId = record.id;
-    saveState(state);
-    return { ok: true, record };
+    const result = commitVaultChange(state, record.id, activeCred.buffer, creating);
+    return result.ok ? { ok: true, record } : result;
   }
 
   function snapshotStatus(state, activeCred) {
@@ -822,13 +938,9 @@ export function createAccountManager({
       if (state.accounts[idx].id === state.activeId || (matched && matched.id === cleanId)) {
         return { ok: false, error: '请先切换到其他账号后再移除当前账号' };
       }
-      const rmRes = keychain.remove(VAULT_SERVICE, cleanId);
-      if (!rmRes.ok) {
-        return { ok: false, error: rmRes.error || '删除钥匙串备份失败' };
-      }
       state.accounts.splice(idx, 1);
-      saveState(state);
-      return snapshotStatus(state, activeCred);
+      const result = commitVaultChange(state, cleanId, null);
+      return result.ok ? snapshotStatus(state, activeCred) : result;
     } finally {
       zeroBuffer(activeCred.buffer);
     }
@@ -863,9 +975,9 @@ export function createAccountManager({
         }
       }
       if (dest) {
-        const write = keychain.write(ACTIVE_SERVICE, dest, targetBuffer);
-        if (!write.ok) return { ok: false, error: write.error || '写入失败，应用保持退出' };
         changed.push(dest);
+        const write = keychain.write(ACTIVE_SERVICE, dest, targetBuffer);
+        if (!write.ok) throw new Error(write.error || '写入失败，应用保持退出');
         const access = checkSlot(dest, true);
         if (!access.ok) throw new Error(access.error);
         const readback = keychain.read(ACTIVE_SERVICE, dest, { allowInteraction: false });
@@ -879,9 +991,9 @@ export function createAccountManager({
       flagChanged = true;
       for (const slot of snapshots.keys()) {
         if (slot === dest) continue;
+        changed.push(slot);
         const removed = keychain.remove(ACTIVE_SERVICE, slot);
         if (!removed.ok) throw new Error('旧登录项清理失败');
-        changed.push(slot);
       }
       state.activeId = target?.id || '';
       if (target) target.lastUsedAt = now();
@@ -890,14 +1002,8 @@ export function createAccountManager({
     } catch (err) {
       let restored = true;
       for (const slot of changed.reverse()) {
-        try {
-          const original = snapshots.get(slot);
-          const result = original ? keychain.write(ACTIVE_SERVICE, slot, original)
-            : keychain.remove(ACTIVE_SERVICE, slot);
-          if (!result.ok) restored = false;
-        } catch {
-          restored = false;
-        }
+        const prior = { exists: snapshots.has(slot), buffer: snapshots.get(slot) };
+        if (!restoreItem(ACTIVE_SERVICE, slot, prior, slot === dest ? targetBuffer : null)) restored = false;
       }
       try {
         if (flagChanged) setUnifiedFlag(home, oldFlag);
@@ -980,8 +1086,9 @@ export function createAccountManager({
       clearStandaloneOAuthFiles(home);
 
       // Relaunch only after the session has been committed.
-      if (relaunch && launchAntigravity()?.ok === false) {
-        return { ok: false, error: '登录状态已更新，但启动失败，请手动打开 Antigravity' };
+      if (relaunch) {
+        const result = await relaunchAfterCommit();
+        if (!result.ok) return result;
       }
 
       return {
@@ -1035,8 +1142,9 @@ export function createAccountManager({
       clearStandaloneOAuthFiles(home);
 
       // Launch the official sign-in page.
-      if (relaunch && launchAntigravity()?.ok === false) {
-        return { ok: false, error: '登录状态已更新，但启动失败，请手动打开 Antigravity' };
+      if (relaunch) {
+        const result = await relaunchAfterCommit();
+        if (!result.ok) return result;
       }
 
       return { ok: true };
@@ -1051,10 +1159,11 @@ export function createAccountManager({
     isSwitching: () => switching,
     readActiveCredential,
     getStatus,
-    saveCurrent,
-    renameAccount,
-    removeAccount,
-    switchTo,
-    addNewAccount,
+    isBusy,
+    saveCurrent: args => mutate(saveCurrent, args),
+    renameAccount: args => mutate(renameAccount, args),
+    removeAccount: args => mutate(removeAccount, args),
+    switchTo: async args => mutate(switchTo, args),
+    addNewAccount: async args => mutate(addNewAccount, args),
   };
 }

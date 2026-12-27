@@ -398,14 +398,14 @@
 
     <div id="top-hud">
       <div class="ops-title">AGENT OPS / DISPATCH CENTER</div>
-      <div class="ops-sub" id="ops-sub">ANTIGRAVITY LIVE TELEMETRY · LOCAL EVENT BUS</div>
+      <div class="ops-sub" id="ops-sub">本地日志 · 最近 96 KiB · 状态由最近活动推断</div>
       <div class="kpi-grid">
         <div class="kpi-item">
-          <div class="kpi-label">STEPS TOTAL</div>
+          <div class="kpi-label">LATEST STEP</div>
           <div class="kpi-val" id="kpi-steps">--</div>
         </div>
         <div class="kpi-item">
-          <div class="kpi-label">AGENTS ACTIVE</div>
+          <div class="kpi-label">ACTIVE CHANNELS</div>
           <div class="kpi-val" id="kpi-agents">--</div>
         </div>
         <div class="kpi-item">
@@ -413,7 +413,7 @@
           <div class="kpi-val" id="kpi-tools">--</div>
         </div>
         <div class="kpi-item">
-          <div class="kpi-label">OUTPUT TOKENS</div>
+          <div class="kpi-label">LAST OUTPUT</div>
           <div class="kpi-val" id="kpi-tokens">--</div>
         </div>
         <div class="kpi-item">
@@ -423,23 +423,23 @@
       </div>
     </div>
 
-    <div id="top-controls">
-      <button class="hud-btn active" id="btn-tab-ops" type="button">AGENT 监控</button>
-      <button class="hud-btn" id="btn-tab-usage" type="button">TOKEN 与配额</button>
-      <button class="hud-btn active" id="btn-boost" type="button">OVERDRIVE: OFF</button>
-      <button class="hud-btn" id="btn-fs" type="button">FULLSCREEN</button>
-    </div>
-
     <div id="right-hud">
       <div class="status-box">
-        <b>STABILITY CHECK / DYNAMICS</b><br />
-        CFL = <span id="dyn-cfl">0.08</span> · FPS = <span id="dyn-fps">60</span> · MODEL = <span id="dyn-model">--</span>
+        <b>粒子与环形代码为装饰动画</b><br />
+        FPS = <span id="dyn-fps">--</span> · MODEL = <span id="dyn-model">--</span>
       </div>
       <div class="status-box">
-        <b>WORKFLOW / TRACE STATE</b><br />
-        <span id="trace-state">Full provenance trace verified · local transcript</span>
+        <b>节点条表示相对调用次数</b><br />
+        <span id="trace-state">正在连接本地日志...</span>
       </div>
     </div>
+  </div>
+
+  <div id="top-controls">
+    <button class="hud-btn active" id="btn-tab-ops" type="button">AGENT 监控</button>
+    <button class="hud-btn" id="btn-tab-usage" type="button">TOKEN 用量</button>
+    <button class="hud-btn active" id="btn-boost" type="button">OVERDRIVE: OFF</button>
+    <button class="hud-btn" id="btn-fs" type="button">FULLSCREEN</button>
   </div>
 
   <div id="usage-view">
@@ -448,12 +448,12 @@
         <div style="font-size:13px;font-weight:700;color:var(--cyan);" id="u-poetic-title">「云淡风轻 · 静水深流」</div>
         <div style="font-size:11px;color:var(--muted);margin-top:3px;" id="u-poetic-hint">正在加载本地会话统计...</div>
       </div>
-      <div style="font-size:10px;color:var(--muted);" id="u-scope-note">仅统计本机已保存会话日志；比例基于本地参考基准</div>
+      <div style="font-size:10px;color:var(--muted);" id="u-scope-note">仅统计本机日志，比例按本地参考基准估算</div>
     </div>
 
     <div class="usage-grid">
       <div class="usage-card">
-        <div class="usage-card-label">真实消耗 TOKENS</div>
+        <div class="usage-card-label">非缓存输入与输出 TOKENS</div>
         <div class="usage-card-val" id="u-real-tokens">--</div>
       </div>
       <div class="usage-card">
@@ -473,7 +473,7 @@
     <div class="usage-card" style="display:flex;flex-direction:column;gap:10px;">
       <div>
         <div style="display:flex;justify-content:space-between;font-size:11px;">
-          <span>5 小时滑动窗口（参考基准 5.0M 真实消耗）</span>
+          <span>过去 5 小时（不含缓存，参考基准 5.0M）</span>
           <span id="u-5h-label">--</span>
         </div>
         <div class="usage-bar-track">
@@ -482,7 +482,7 @@
       </div>
       <div>
         <div style="display:flex;justify-content:space-between;font-size:11px;">
-          <span>7 天滑动窗口（参考基准 35.0M 真实消耗）</span>
+          <span>近 7 个自然日（不含缓存，参考基准 35.0M）</span>
           <span id="u-7d-label">--</span>
         </div>
         <div class="usage-bar-track">
@@ -498,10 +498,10 @@
           <tr>
             <th>模型</th>
             <th>请求数</th>
-            <th>总输入</th>
+            <th>非缓存输入</th>
             <th>缓存读取</th>
             <th>输出</th>
-            <th>真实消耗</th>
+            <th>非缓存输入与输出</th>
             <th>缓存命中率</th>
           </tr>
         </thead>
@@ -521,7 +521,7 @@
 
     <section class="panel">
       <div class="panel-hdr">
-        <span>ADVECTION / PARTICLE SOLVER FIELD FLOW</span>
+        <span>PARTICLE FLOW / ANIMATION</span>
         <span class="meta" id="flow-step">step 0</span>
       </div>
       <div id="flow-wrap">
@@ -543,7 +543,7 @@
 
     <section class="panel">
       <div class="panel-hdr">
-        <span>12 AGENTS / DISPATCH ORCHESTRATION</span>
+        <span>12 CHANNELS / RECENT ACTIVITY</span>
         <span class="meta" id="roster-meta">0 idle</span>
       </div>
       <div class="panel-body">
@@ -562,25 +562,17 @@
 
   let W = 0, H = 0, FW = 0, FH = 0;
   let overdrive = false;
-  let telemetry = {
+  const idleTelemetry = {
     state: 'idle',
     label: 'STANDBY',
     activityLevel: 0.45,
-    kpi: { totalSteps: 0, toolCallsCount: 0, activeAgents: 2, totalAgents: 12, outputTokens: 0, model: 'antigravity', updatedAgoSec: 0 },
-    sources: [
-      { id: 'SRC-01', name: 'daemon.mjs', progress: 0.9, kind: 'SYS' },
-      { id: 'SRC-02', name: 'injector.js', progress: 0.85, kind: 'SYS' },
-      { id: 'SRC-03', name: 'ops.html', progress: 0.95, kind: 'EDIT' },
-      { id: 'SRC-04', name: 'transcript.jsonl', progress: 0.78, kind: 'READ' },
-      { id: 'SRC-05', name: 'config.json', progress: 1.0, kind: 'CFG' },
-      { id: 'SRC-06', name: 'cdp-stream', progress: 0.82, kind: 'EXEC' },
-      { id: 'SRC-07', name: 'base.zh-CN.json', progress: 0.91, kind: 'READ' },
-      { id: 'SRC-08', name: 'media-bus', progress: 0.76, kind: 'NET' },
-    ],
+    kpi: {},
+    sources: [],
     events: [],
-    runtimeCode: { file: 'daemon.mjs', lines: ['// Connecting to Antigravity local telemetry...'] },
+    runtimeCode: { file: '—', lines: [] },
     roster: [],
   };
+  let telemetry = idleTelemetry;
 
   function resize() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -670,17 +662,20 @@
 
   function updateDomPanels() {
     const k = telemetry.kpi || {};
-    document.getElementById('kpi-steps').textContent = String(k.totalSteps ?? 0);
-    document.getElementById('kpi-agents').innerHTML = `${k.activeAgents ?? 2} <span>/ ${k.totalAgents ?? 12}</span>`;
-    document.getElementById('kpi-tools').textContent = String(k.toolCallsCount ?? 0);
-    document.getElementById('kpi-tokens').innerHTML = `${((k.outputTokens || 0) / 1000).toFixed(1)} <span>k</span>`;
+    document.getElementById('kpi-steps').textContent = String(k.totalSteps ?? '—');
+    document.getElementById('kpi-agents').textContent = k.activeAgents == null ? '—' : `${k.activeAgents} / ${k.totalAgents}`;
+    document.getElementById('kpi-tools').textContent = String(k.toolCallsCount ?? '—');
+    document.getElementById('kpi-tokens').textContent = k.outputTokens == null ? '—' : formatTok(k.outputTokens);
     document.getElementById('kpi-state').textContent = (telemetry.label || 'STANDBY').toUpperCase();
-    document.getElementById('dyn-model').textContent = k.model || 'gemini-4';
+    document.getElementById('dyn-model').textContent = k.model || '—';
+    document.getElementById('trace-state').textContent = telemetry.label === 'OFFLINE'
+      ? '本地服务连接中断'
+      : k.updatedAgoSec == null ? '暂无可用日志' : `最近日志更新于 ${k.updatedAgoSec} 秒前`;
 
     // Panel 1: Events
     const evList = document.getElementById('ev-list');
     const evs = telemetry.events || [];
-    document.getElementById('ev-count').textContent = `${evs.length} events`;
+    document.getElementById('ev-count').textContent = `${Math.min(evs.length, 18)} events`;
     evList.innerHTML = evs.length
       ? evs.slice(0, 18).map((e) =>
           `<div class="ev-row"><span class="ev-tag tag-${e.tag || 'BUILD'}">${e.tag || 'BUILD'}</span><span class="ev-text">${escapeHtml(e.text)}</span></div>`
@@ -710,16 +705,20 @@
     return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   }
 
+  let telemetryPending = false;
   async function pollTelemetry() {
+    if (telemetryPending || document.hidden) return;
+    telemetryPending = true;
     try {
       const res = await fetch('/agent-telemetry', { cache: 'no-store' });
       const data = await res.json();
-      if (data?.ok) {
-        telemetry = data;
-        updateDomPanels();
-      }
+      if (!data?.ok) throw new Error('telemetry unavailable');
+      telemetry = data;
     } catch {
-      // ignore transient error
+      telemetry = { ...idleTelemetry, label: 'OFFLINE' };
+    } finally {
+      telemetryPending = false;
+      updateDomPanels();
     }
   }
   pollTelemetry();
@@ -731,7 +730,6 @@
   const stageWrap = document.getElementById('stage-wrap');
   const dockEl = document.getElementById('dock');
   const usageView = document.getElementById('usage-view');
-  const topControls = document.getElementById('top-controls');
 
   function formatTok(n) {
     const v = Number(n) || 0;
@@ -756,20 +754,21 @@
     if (stageWrap) stageWrap.style.display = isUsage ? 'none' : '';
     if (dockEl) dockEl.style.display = isUsage ? 'none' : '';
     if (usageView) usageView.classList.toggle('open', isUsage);
-    if (topControls) {
-      topControls.style.position = isUsage ? 'fixed' : 'absolute';
-    }
     if (isUsage) pollTokenUsage();
+    else resize();
   }
 
   btnTabOps?.addEventListener('click', () => switchOpsTab('ops'));
   btnTabUsage?.addEventListener('click', () => switchOpsTab('usage'));
 
+  let usagePending = false;
   async function pollTokenUsage() {
+    if (usagePending || document.hidden || activeOpsTab !== 'usage') return;
+    usagePending = true;
     try {
       const res = await fetch('/token-usage', { cache: 'no-store' });
       const u = await res.json();
-      if (!u?.ok) return;
+      if (!u?.ok) throw new Error('usage unavailable');
       document.getElementById('u-poetic-title').textContent =
         `「${u.poetic?.title || ''}」（第 ${u.poetic?.tier || 1} 档 / ${u.poetic?.totalTiers || 5} 档）`;
       document.getElementById('u-poetic-hint').textContent = u.poetic?.hint || '';
@@ -805,10 +804,11 @@
           .join('');
       }
     } catch {
-      // ignore transient error
+      document.getElementById('u-scope-note').textContent = '暂时无法刷新，请勿将保留的统计当作最新数据。';
+    } finally {
+      usagePending = false;
     }
   }
-  pollTokenUsage();
   setInterval(pollTokenUsage, 5000);
 
   let frameCount = 0;
@@ -829,6 +829,7 @@
     const rOuter = rMid + Math.min(W, H) * 0.13;
 
     const sources = telemetry.sources || [];
+    const maxCalls = Math.max(1, ...sources.map(s => s.calls));
     const srcCount = Math.max(sources.length, 6);
     const topY = Math.max(110, H * 0.22);
     const botY = H - 24;
@@ -845,13 +846,13 @@
       mctx.fillStyle = 'rgba(94, 234, 212, 0.78)';
       mctx.fillText(`${s.id}`, sx, sy - 4);
       mctx.fillStyle = 'rgba(226, 232, 240, 0.75)';
-      mctx.fillText(s.name, sx + 44, sy - 4);
+      mctx.fillText(`${s.name} ×${s.calls}`, sx + 44, sy - 4);
 
-      // 微型进度条
+      // 相对调用次数
       mctx.fillStyle = 'rgba(148, 163, 184, 0.16)';
       mctx.fillRect(sx, sy, 128, 3);
       mctx.fillStyle = 'rgba(94, 234, 212, 0.72)';
-      mctx.fillRect(sx, sy, 128 * (s.progress || 0.8), 3);
+      mctx.fillRect(sx, sy, 128 * s.calls / maxCalls, 3);
 
       // 连线汇聚到同心弧
       const targetAngle = -0.68 + (i / Math.max(1, srcCount - 1)) * 1.36;
@@ -870,6 +871,7 @@
 
     // 2. 左侧高速奔涌粒子
     for (const p of leftParticles) {
+      if (sources.length === 0) break;
       p.t += p.speed * speedMult;
       if (p.t >= 1) {
         p.t = 0;
@@ -1042,7 +1044,7 @@
   }
 
   function loop(now) {
-    if (!document.hidden) {
+    if (!document.hidden && activeOpsTab === 'ops' && W && H && FW && FH) {
       drawMain();
       drawFlowPanel();
       frameCount++;

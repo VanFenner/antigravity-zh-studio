@@ -1,3 +1,6 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+const execute = promisify(execFile);
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -40,7 +43,7 @@ export async function discoverCdpPort(fallbackPort = 9222) {
 export async function probeCdpPort(port) {
   try {
     const res = await fetch(`http://127.0.0.1:${port}/json/version`, {
-      signal: AbortSignal.timeout(800),
+      redirect: 'error', signal: AbortSignal.timeout(800),
     });
     return res.ok;
   } catch {
@@ -51,33 +54,41 @@ export async function probeCdpPort(port) {
 export function isAntigravityUiTarget(target, mediaPort = 9223) {
   if (!target || !target.webSocketDebuggerUrl) return false;
   if (target.type !== 'page' && target.type !== 'app') return false;
-  const url = String(target.url || '');
-  const port = Number(mediaPort) || 9223;
-  // 仅匹配 Antigravity 本地主界面，跳过内置浏览器打开的外部网页、data: 启动页及插件自身 /ops 页
-  if (
-    url.startsWith(`http://127.0.0.1:${port}/`) ||
-    url.startsWith(`http://localhost:${port}/`)
-  ) {
+  try {
+    const url = new URL(target.url);
+    if (!['http:', 'https:'].includes(url.protocol) || !['localhost','127.0.0.1'].includes(url.hostname) ||
+        !url.port || url.username || url.password || Number(url.port) === Number(mediaPort)) return false;
+    if (/^\/app\/?$/.test(url.pathname)) return true;
+    return /antigravity/i.test(target.title || '') &&
+      /^\/(?:c(?:\/[^/]+)?|index\.html|workspace(?:\/[^/]+)?|agent|manager|chat)?\/?$/.test(url.pathname);
+  } catch {
     return false;
   }
-  return (
-    url.startsWith('https://127.0.0.1:') ||
-    url.startsWith('http://127.0.0.1:') ||
-    url.startsWith('https://localhost:') ||
-    url.startsWith('file://')
-  );
 }
 
 export async function listTargets(port, mediaPort = 9223) {
   const res = await fetch(`http://127.0.0.1:${port}/json/list`, {
-    signal: AbortSignal.timeout(1500),
+    redirect: 'error', signal: AbortSignal.timeout(1500),
   });
   if (!res.ok) {
     throw new Error(`CDP /json/list failed with status ${res.status}`);
   }
   const targets = await res.json();
   if (!Array.isArray(targets)) return [];
-  return targets.filter((t) => isAntigravityUiTarget(t, mediaPort));
+  const candidates = targets.filter(t => {
+    if (!isAntigravityUiTarget(t, mediaPort)) return false;
+    try {
+      const ws = new URL(t.webSocketDebuggerUrl);
+      return ws.protocol === 'ws:' && ['127.0.0.1', 'localhost'].includes(ws.hostname) &&
+        !ws.username && !ws.password && Number(ws.port) === Number(port) &&
+        ws.pathname === '/devtools/page/' + t.id;
+    } catch {
+      return false;
+    }
+  });
+  if (!candidates.length) return [];
+  const origins = await verifiedOrigins(port, candidates);
+  return candidates.filter(t => origins.has(new URL(t.url).origin));
 }
 
 /**
@@ -222,4 +233,54 @@ export class CdpClient {
       }
     }
   }
+}
+
+// The UI port changes on each launch. Match both listeners to the same installed
+// app instead of treating all local sites (or every file:// tab) as application UI.
+export function ownedUiOrigins(port, candidates, listeners, processes) {
+  const owners = new Map();
+  let pid;
+  for (const line of listeners.split('\n')) {
+    if (line.startsWith('p')) pid = Number(line.slice(1));
+    const socket = /^n(?:127\.0\.0\.1|\[::1\]):(\d+)$/.exec(line);
+    if (socket && pid) owners.set(Number(socket[1]), pid);
+  }
+  const main = owners.get(Number(port));
+  const app = '/Applications/Antigravity.app/Contents/';
+  const allowed = new Set();
+  let verified = false;
+  for (const row of processes.split('\n')) {
+    const match = row.trim().match(/^(\d+)\s+(\d+)\s+(.+)$/);
+    if (!match) continue;
+    const [, child, parent, command] = match;
+    if (Number(child) === main && command === app + 'MacOS/Antigravity') verified = true;
+    if (Number(parent) === main && command === app + 'Resources/bin/language_server') {
+      allowed.add(Number(child));
+    }
+  }
+  if (!verified) return new Set();
+  allowed.add(main);
+  const result = new Set();
+  for (const target of candidates) {
+    const url = new URL(target.url);
+    if (allowed.has(owners.get(Number(url.port)))) result.add(url.origin);
+  }
+  return result;
+}
+
+async function verifiedOrigins(port, candidates) {
+  const ports = new Set([Number(port), ...candidates.map(t => Number(new URL(t.url).port))]);
+  const [listeners, processes] = await Promise.all([
+    execute('/usr/sbin/lsof', ['-nP', ...Array.from(ports, p => '-iTCP:' + p), '-sTCP:LISTEN', '-Fpn'], {timeout: 3000}),
+    execute('/bin/ps', ['-ax', '-o', 'pid=,ppid=,comm='], {timeout: 3000, maxBuffer: 4 * 1024 * 1024}),
+  ]);
+  return ownedUiOrigins(port, candidates, listeners.stdout, processes.stdout);
+}
+
+export function guardInjection(target, expression) {
+  const url = new URL(target.url);
+  // Check again at execution time in case the renderer has already navigated.
+  return '(location.origin === ' + JSON.stringify(url.origin) +
+    ' && location.pathname === ' + JSON.stringify(url.pathname) +
+    ') ? (' + expression.trim().replace(/;$/, '') + ') : null';
 }

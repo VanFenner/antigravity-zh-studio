@@ -4,7 +4,7 @@
  */
 (function initAntigravityZhPlugin(payload) {
   const GLOBAL_KEY = '__AGY_ZH_PLUGIN__';
-  const VERSION = 26;
+  const VERSION = 28;
   const SKIP_TAGS = new Set([
     'SCRIPT',
     'STYLE',
@@ -18,10 +18,14 @@
     'SVG',
   ]);
   const SKIP_SELECTORS = [
+    ...Array.from(SKIP_TAGS, tag => tag.toLowerCase()),
     '.monaco-editor',
     '.xterm',
     '.view-lines',
-    '[contenteditable="true"]',
+    '.prose',
+    '.markdown-body',
+    '[contenteditable]:not([contenteditable="false"])',
+    '[translate="no"]',
     '[data-agy-zh-ignore="true"]',
     '#agy-zh-toggle-pill',
     '#agy-zh-dock',
@@ -45,11 +49,41 @@
     return false;
   }
 
+  function restorePreviousVersion(existing) {
+    if (typeof existing.restoreSubtree === 'function') {
+      existing.restoreSubtree(document);
+      return;
+    }
+    // Older injectors kept the first source forever. Undo only changes that still
+    // match that injector's translation, keeping labels the host has since reused.
+    if (existing.locale === 'en' || typeof existing.applyAll !== 'function' ||
+        typeof existing.translateString !== 'function') return;
+    const changes = new MutationObserver(() => {});
+    changes.observe(document, {
+      subtree: true, characterDataOldValue: true, attributeOldValue: true,
+      attributeFilter: TRANSLATABLE_ATTRS,
+    });
+    try {
+      existing.locale = 'en';
+      existing.applyAll();
+      for (const { target, attributeName, oldValue } of changes.takeRecords()) {
+        const restored = attributeName ? target.getAttribute(attributeName) : target.nodeValue;
+        if (existing.translateString(restored) === oldValue) continue;
+        if (!attributeName) target.nodeValue = oldValue;
+        else if (oldValue === null) target.removeAttribute(attributeName);
+        else target.setAttribute(attributeName, oldValue);
+      }
+    } finally {
+      changes.disconnect();
+    }
+  }
+
   function createOrUpdateState(data) {
     const existing = window[GLOBAL_KEY];
     if (existing) {
       if (existing.version !== VERSION) {
         if (existing.observer) existing.observer.disconnect();
+        restorePreviousVersion(existing);
         if (existing.pendingTimer) {
           clearTimeout(existing.pendingTimer);
           existing.pendingTimer = null;
@@ -69,6 +103,7 @@
           if (el) el.remove();
         }
       } else {
+        if (data.sessionKey) existing.updateSession(data.sessionKey, data.apiBase);
         existing.dict = data.dict || existing.dict;
         existing.locale = data.locale || existing.locale;
         existing.floatingToggle =
@@ -133,11 +168,27 @@
 
     const originalTextMap = new WeakMap();
     const originalAttrMap = new WeakMap();
-    const trackedTextNodes = new Set();
-    const trackedElements = new Set();
+
+    // Keep the capability in this closure. Never put it in a media URL, DOM or config file.
+    let sessionKey = data.sessionKey;
+    let serviceBase = data.apiBase;
+    function studioFetch(endpoint, options = {}) {
+      if (!serviceBase || !/^\/(?!\/)/.test(endpoint)) throw new Error('Studio 服务不可用');
+      const headers = { ...options.headers };
+      if (sessionKey) headers['X-Studio-Session'] = sessionKey;
+      return fetch(serviceBase + endpoint, { ...options, headers, redirect: 'error', credentials: 'omit' });
+    }
 
     const state = {
       version: VERSION,
+      updateSession(key, base) {
+        if (sessionKey !== key) {
+          this.accountsLastFetch = 0;
+          this.tokenUsageLastFetch = 0;
+        }
+        sessionKey = key;
+        serviceBase = base;
+      },
       dict: data.dict || {},
       locale: data.locale || 'zh-CN',
       floatingToggle: Boolean(data.floatingToggle),
@@ -195,7 +246,7 @@
         if (!force && now - this.tokenUsageLastFetch < 12000) return;
         this.tokenUsageFetching = true;
         try {
-          const res = await fetch(`${this.apiBase}/token-usage`, { cache: 'no-store' });
+          const res = await studioFetch('/token-usage', { cache: 'no-store' });
           if (res.ok) {
             this.tokenUsage = await res.json();
             this.tokenUsageLastFetch = Date.now();
@@ -230,7 +281,7 @@
         this.accountsFetching = true;
         try {
           const qs = interactive ? '?interactive=1' : '';
-          const res = await fetch(`${this.apiBase}/accounts${qs}`, { cache: 'no-store' });
+          const res = await studioFetch(`/accounts${qs}`, { cache: 'no-store' });
           if (res.status === 404) {
             this.accountError = '守护进程未重载（404），请重启 com.antigravity.zh-studio';
             return;
@@ -707,7 +758,7 @@
           return;
         }
 
-        const pageTitles = ['总 Token 消耗', '今日与近 7 天', '等价账单 & 7日趋势', '模型消耗排行'];
+        const pageTitles = ['总 Token 消耗', '今日与近 7 个自然日', '估算费用与 7 日趋势', '模型消耗排行'];
         const page = this.tokenPage || 0;
         const hitPct = ((data.cacheHitRate || 0) * 100).toFixed(1);
         const fmt = (n) => this.formatCompactTokens(n);
@@ -754,7 +805,7 @@
               </div>
               <div style="padding:6px 8px;border-radius:6px;background:rgba(255,255,255,0.045);">
                 <div style="display:flex;justify-content:space-between;align-items:baseline;">
-                  <span style="font-size:10px;color:#94a3b8;">近 7 天总计</span>
+                  <span style="font-size:10px;color:#94a3b8;">近 7 个自然日总计</span>
                   <span style="font-size:13px;font-weight:700;color:#93c5fd;">${fmt(w7All)}</span>
                 </div>
                 <div style="font-size:9.5px;color:#94a3b8;margin-top:2px;">非缓存 ${fmt(w7.realTokens)} · 缓存 ${fmt(w7.cacheReadTokens)} · ${w7.requests || 0} 次</div>
@@ -796,7 +847,7 @@
             </div>
             <div style="display:flex;justify-content:space-between;font-size:9.5px;color:#94a3b8;margin-top:2px;">
               <span>今日约 ${fmtUsd(cost.todayUsd)}</span>
-              <span>近 7 天约 ${fmtUsd(cost.window7dUsd)}</span>
+              <span>近 7 个自然日约 ${fmtUsd(cost.window7dUsd)}</span>
             </div>
             <div style="display:flex;align-items:flex-end;gap:4px;margin-top:7px;padding:6px 6px 4px;border-radius:7px;background:rgba(255,255,255,0.035);">
               ${barsHtml || '<div style="width:100%;text-align:center;font-size:10px;color:#94a3b8;">暂无近 7 天数据</div>'}
@@ -884,7 +935,7 @@
 
       persistConfig(patch) {
         if (!this.apiBase) return;
-        fetch(`${this.apiBase}/config`, {
+        studioFetch('/config', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(patch),
@@ -903,7 +954,7 @@
             this.googleLoginVisible()) {
           return { ok: false, error: '请先在 Antigravity 完成 Google 登录，再保存或切换账号。原备份已保留。' };
         }
-        const res = await fetch(`${this.apiBase}${endpoint}`, {
+        const res = await studioFetch(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
@@ -999,7 +1050,8 @@
         if (typeof raw !== 'string') return raw;
         const trimmed = raw.trim();
         if (!trimmed || looksLikeCodeOrPath(trimmed)) return raw;
-        const translated = this.dict[trimmed] || this.translateDynamic(trimmed);
+        const known = Object.hasOwn(this.dict, trimmed) && this.dict[trimmed];
+        const translated = (typeof known === 'string' && known) || this.translateDynamic(trimmed);
         if (!translated) return raw;
         const leading = raw.match(/^\s*/)?.[0] || '';
         const trailing = raw.match(/\s*$/)?.[0] || '';
@@ -1015,7 +1067,6 @@
             acceptNode(node) {
               const p = node.parentElement;
               if (!p || shouldSkipElement(p)) return NodeFilter.FILTER_REJECT;
-              if (p.closest('.prose, .markdown-body')) return NodeFilter.FILTER_REJECT;
               return NodeFilter.FILTER_ACCEPT;
             },
           }
@@ -1036,65 +1087,79 @@
         return Array.from(found);
       },
 
-      processTextNode(node) {
+      // A cached source is valid only while the visible value is our own output.
+      // Both maps are weak and only contain fields actually changed by this plugin.
+      processTextNode(node, restore = false) {
         if (!node || node.nodeType !== Node.TEXT_NODE) return;
-        const parent = node.parentElement;
-        if (!parent || shouldSkipElement(parent)) return;
-
-        if (!originalTextMap.has(node)) {
-          originalTextMap.set(node, node.nodeValue);
-          trackedTextNodes.add(node);
-        }
-        const orig = originalTextMap.get(node);
-        if (this.locale === 'en') {
-          if (node.nodeValue !== orig) node.nodeValue = orig;
-          return;
-        }
-        const next = this.translateString(orig);
-        if (next !== orig && node.nodeValue !== next) {
-          node.nodeValue = next;
-          this.translatedCount++;
+        const previous = originalTextMap.get(node);
+        if (restore && !previous) return;
+        const current = node.nodeValue;
+        const source = previous?.rendered === current ? previous.source : current;
+        const rendered = restore || this.locale === 'en' || shouldSkipElement(node.parentElement)
+          ? source : this.translateString(source);
+        if (rendered === source) originalTextMap.delete(node);
+        else originalTextMap.set(node, { source, rendered });
+        if (current !== rendered) {
+          node.nodeValue = rendered;
+          if (rendered !== source) this.translatedCount++;
         }
       },
 
-      processAttributes(el) {
-        if (shouldSkipElement(el)) return;
-        let attrStore = originalAttrMap.get(el);
+      processAttributes(el, restore = false) {
+        let store = originalAttrMap.get(el);
+        if (restore && !store) return;
+        const keepOriginal = restore || this.locale === 'en' || shouldSkipElement(el);
         for (const attr of TRANSLATABLE_ATTRS) {
-          if (!el.hasAttribute(attr)) continue;
+          const previous = store?.[attr];
+          if (restore && !previous) continue;
           const current = el.getAttribute(attr);
-          if (!attrStore) {
-            attrStore = {};
-            originalAttrMap.set(el, attrStore);
-            trackedElements.add(el);
+          if (current === null) {
+            if (previous) delete store[attr];
+            continue;
           }
-          if (!(attr in attrStore)) {
-            attrStore[attr] = current;
-          }
-          const orig = attrStore[attr];
-          if (this.locale === 'en') {
-            if (current !== orig) el.setAttribute(attr, orig);
+          const source = previous?.rendered === current ? previous.source : current;
+          const rendered = keepOriginal ? source : this.translateString(source);
+          if (rendered === source) {
+            if (previous) delete store[attr];
           } else {
-            const next = this.translateString(orig);
-            if (next !== orig && current !== next) {
-              el.setAttribute(attr, next);
+            if (!store) {
+              store = Object.create(null);
+              originalAttrMap.set(el, store);
             }
+            store[attr] = { source, rendered };
           }
+          if (current !== rendered) el.setAttribute(attr, rendered);
         }
+        if (store && !Object.keys(store).length) originalAttrMap.delete(el);
+      },
+
+      restoreSubtree(root) {
+        // Walk live or just-detached nodes rather than retaining a permanent set.
+        const restore = node => {
+          if (node.nodeType === Node.TEXT_NODE) this.processTextNode(node, true);
+          if (node.nodeType === Node.ELEMENT_NODE) this.processAttributes(node, true);
+        };
+        const start = root === document ? document.body || document.documentElement : root;
+        if (!start) return;
+        restore(start);
+        if (start.nodeType !== Node.ELEMENT_NODE) return;
+        const walker = document.createTreeWalker(start, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+        let node;
+        while ((node = walker.nextNode())) restore(node);
       },
 
       walk(root) {
+        if (root === document) root = document.body || document.documentElement;
         if (!root) return;
         if (root.nodeType === Node.TEXT_NODE) {
           this.processTextNode(root);
           return;
         }
-        if (root.nodeType !== Node.ELEMENT_NODE && root !== document) return;
-        if (root !== document && shouldSkipElement(root)) return;
-        if (root !== document) this.processAttributes(root);
+        if (shouldSkipElement(root)) return;
+        this.processAttributes(root);
 
         const walker = document.createTreeWalker(
-          root === document ? document.body || document.documentElement : root,
+          root,
           NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
           {
             acceptNode(node) {
@@ -1121,32 +1186,11 @@
       applyAll() {
         this.translatedCount = 0;
         if (this.locale === 'en') {
-          for (const node of trackedTextNodes) {
-            if (!node.isConnected) {
-              trackedTextNodes.delete(node);
-              continue;
-            }
-            const orig = originalTextMap.get(node);
-            if (orig !== undefined && node.nodeValue !== orig) {
-              node.nodeValue = orig;
-            }
-          }
-          for (const el of trackedElements) {
-            if (!el.isConnected) {
-              trackedElements.delete(el);
-              continue;
-            }
-            const store = originalAttrMap.get(el);
-            if (!store) continue;
-            for (const [attr, orig] of Object.entries(store)) {
-              if (el.getAttribute(attr) !== orig) {
-                el.setAttribute(attr, orig);
-              }
-            }
-          }
-          return;
+          this.pendingRoots?.clear();
+          this.restoreSubtree(document);
+        } else {
+          this.walk(document);
         }
-        this.walk(document);
       },
 
       scheduleWalk(addedNodes) {
@@ -1409,7 +1453,7 @@
 
         if (
           existingEl &&
-          existingEl.dataset.path === this.bgCurrentPath &&
+          existingEl.dataset.path === this.bgCurrentPath && !existingEl.error && existingEl.src === mediaUrl &&
           existingEl.tagName === (isVideo ? 'VIDEO' : 'IMG')
         ) {
           this.applyBgStyle(existingEl);
@@ -1425,6 +1469,7 @@
         el.id = 'agy-bg-media';
         el.dataset.path = this.bgCurrentPath;
         el.setAttribute('data-agy-zh-ignore', 'true');
+        el.crossOrigin = 'anonymous';
         el.src = mediaUrl;
         Object.assign(el.style, {
           position: 'fixed',
@@ -2121,7 +2166,7 @@
         const pollStatus = async () => {
           if (document.hidden || !this.apiBase) return;
           try {
-            const res = await fetch(`${this.apiBase}/agent-status`, { cache: 'no-store' });
+            const res = await studioFetch('/agent-status', { cache: 'no-store' });
             const data = await res.json();
             if (data?.ok) {
               agentState = data;
@@ -4108,16 +4153,34 @@
         this.observer = new MutationObserver((mutations) => {
           const added = [];
           for (const m of mutations) {
-            if (m.addedNodes && m.addedNodes.length > 0) {
-              for (const n of m.addedNodes) added.push(n);
+            const target = m.target;
+            if (m.type === 'childList') {
+              for (const n of m.removedNodes) {
+                this.pendingRoots?.delete(n);
+                this.restoreSubtree(n);
+              }
+              if (this.locale !== 'en' && !shouldSkipElement(target)) {
+                for (const n of m.addedNodes) added.push(n);
+              }
+              continue;
+            }
+            if (this.locale === 'en' || !target.isConnected) continue;
+            if (m.type === 'characterData') {
+              if (originalTextMap.get(target)?.rendered !== target.nodeValue) this.processTextNode(target);
+            } else if (TRANSLATABLE_ATTRS.includes(m.attributeName)) {
+              const own = originalAttrMap.get(target)?.[m.attributeName];
+              if (own?.rendered !== target.getAttribute(m.attributeName)) this.processAttributes(target);
+            } else {
+              if (shouldSkipElement(target)) this.restoreSubtree(target);
+              else added.push(target);
             }
           }
           if (added.length > 0) this.scheduleWalk(added);
         });
-        const target = document.body || document.documentElement;
-        if (target) {
-          this.observer.observe(target, { childList: true, subtree: true });
-        }
+        this.observer.observe(document, {
+          childList: true, subtree: true, characterData: true, attributes: true,
+          attributeFilter: [...TRANSLATABLE_ATTRS, 'contenteditable', 'data-agy-zh-ignore', 'translate'],
+        });
       },
     };
 

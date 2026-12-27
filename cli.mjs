@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawn, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,6 +11,8 @@ import {
   ROOT_DIR,
   accountManager,
   injectOnce,
+  getMediaType,
+  launchAntigravity,
   loadConfig,
   loadMergedDict,
   runDaemon,
@@ -40,7 +42,7 @@ Antigravity 汉化插件 (CDP 无侵入式) - 用法:
   node cli.mjs lang [zh-CN|en]  切换显示语言（zh-CN 中文 / en 英文原版）
   node cli.mjs fx [on|off]      开启或关闭氛围背景与鼠标交互动画
   node cli.mjs video [路径|off] 设置或关闭本地动态视频壁纸
-  node cli.mjs opacity <0.05~0.5> 调节视频壁纸透明度（默认 0.18）
+  node cli.mjs opacity <0.02~0.85> 调节视频壁纸透明度
   node cli.mjs status        查看守护进程、CDP 端口与词典状态
   node cli.mjs sync-dict     从 GitHub (CHANPAJN/antigravity-langpack) 更新基础中文词库
   node cli.mjs check         校验脚本语法与词典 JSON 完整性
@@ -56,16 +58,71 @@ Antigravity 汉化插件 (CDP 无侵入式) - 用法:
 `);
 }
 
+function fail(message) {
+  console.error(message);
+  process.exitCode = 1;
+}
+
+function launchctl(action, ...args) {
+  const res = spawnSync('launchctl', [action, ...args], { encoding: 'utf8', timeout: 10000 });
+  if (res.status !== 0) {
+    throw new Error(`launchctl ${action} 失败，${res.error?.message || res.stderr?.trim() || '退出码 ' + res.status}`);
+  }
+  return res.stdout;
+}
+
+function agentState() {
+  const rows = launchctl('list').trim().split(/\r?\n/);
+  if (!rows[0]?.includes('Label')) throw new Error('无法识别 launchctl list 输出');
+  const entry = rows.map(row => row.trim().split(/\s+/)).find(fields => fields[2] === PLIST_LABEL);
+  if (!entry) return '未加载';
+  return Number(entry[0]) > 0 ? '运行中' : '已加载但未运行';
+}
+
+async function waitForAgent(expected) {
+  for (let attempt = 0; attempt < 10; attempt++) {
+    if (agentState() === expected) return true;
+    await new Promise(resolve => setTimeout(resolve, 200));
+  }
+  return agentState() === expected;
+}
+
+function reportInjection(result, saved = '') {
+  const { reason, injected = 0, totalTargets = 0 } = result;
+  const prefix = saved ? `已保存${saved}。` : '';
+  if (result.ok && injected > 0 && injected === totalTargets) {
+    console.log(`${prefix}已注入 ${injected}/${totalTargets} 个页面。`);
+    return;
+  }
+  const message = {
+    'no-cdp-port': '未检测到 CDP 端口，请打开 Antigravity 后重试',
+    'no-targets': '未找到可注入的 Antigravity 窗口',
+    'cdp-unavailable': '无法获取 CDP 页面列表',
+    'injection-failed': '所有页面均注入失败',
+    partial: '部分页面注入失败',
+  }[reason] || '未确认注入成功';
+  fail(`${prefix}${message}（成功 ${injected}/${totalTargets}）。`);
+}
+
+async function applySetting(patch, description) {
+  saveConfig(patch);
+  reportInjection(await injectOnce(), description);
+}
+
 async function cmdStatus() {
   const config = loadConfig();
   const dict = loadMergedDict();
   const port = await discoverCdpPort(config.cdpPort);
-  let targetCount = 0;
+  let cdp = '未检测到';
+  if (!port) process.exitCode = 1;
   if (port) {
     try {
-      targetCount = (await listTargets(port)).length;
+      const count = (await listTargets(port, config.mediaPort)).length;
+      cdp = `已连接 (${port}, ${count} 个候选页面)`;
+      if (!count) process.exitCode = 1;
     } catch {
-      targetCount = 0;
+      cdp = `端口 ${port} 可达，读取页面列表失败`;
+      process.exitCode = 1;
     }
   }
   const agentInstalled = fs.existsSync(LAUNCH_AGENT_PATH);
@@ -84,14 +141,10 @@ async function cmdStatus() {
   );
   console.log(`自动接管启动:   ${config.autoRelaunchCdp ? '开启' : '关闭'}`);
   console.log(`合并词典词条数: ${Object.keys(dict).length}`);
-  console.log(
-    `CDP 调试端口:   ${
-      port
-        ? `已连接 (${port}, ${targetCount} 个页面)`
-        : '未检测到（重新打开原版 Antigravity 即可由守护进程自动接管）'
-    }`
-  );
-  console.log(`LaunchAgent:    ${agentInstalled ? '已安装' : '未安装'}`);
+  console.log(`CDP 调试端口:   ${cdp}`);
+  const agent = agentState();
+  console.log(`LaunchAgent:    ${agentInstalled ? '已安装' : '未安装'}，${agent}`);
+  if (agentInstalled ? agent !== '运行中' : agent !== '未加载') process.exitCode = 1;
 }
 
 async function cmdLang(nextLocale) {
@@ -104,57 +157,26 @@ async function cmdLang(nextLocale) {
     console.error('仅支持 zh-CN 或 en');
     process.exit(1);
   }
-  saveConfig({ locale: nextLocale });
-  const res = await injectOnce();
-  if (res.ok) {
-    console.log(`已切换语言为 ${nextLocale}，并即时应用到 ${res.injected} 个窗口。`);
-  } else {
-    console.log(
-      `已保存语言设置为 ${nextLocale}（当前未检测到 CDP 端口，下次打开 Antigravity 时生效）。`
-    );
-  }
+  await applySetting({ locale: nextLocale }, `语言设置 ${nextLocale}`);
 }
 
 async function cmdLaunch() {
   const config = loadConfig();
   const existingPort = await discoverCdpPort(config.cdpPort);
-  if (existingPort) {
-    console.log(`检测到 Antigravity 已在 CDP 端口 ${existingPort} 运行，正在注入...`);
-    const res = await injectOnce(existingPort);
-    console.log(`注入完成：${res.injected}/${res.totalTargets} 个页面。`);
-    return;
-  }
-
-  if (!fs.existsSync(ANTIGRAVITY_BIN)) {
-    console.error(`未找到 Antigravity 可执行文件: ${ANTIGRAVITY_BIN}`);
-    process.exit(1);
-  }
-
-  console.log(`正在启动 Antigravity (--remote-debugging-port=${config.cdpPort})...`);
-  const child = spawn(
-    ANTIGRAVITY_BIN,
-    [`--remote-debugging-port=${config.cdpPort}`],
-    {
-      detached: true,
-      stdio: 'ignore',
-    }
-  );
-  child.unref();
-
+  if (existingPort) return reportInjection(await injectOnce(existingPort));
+  if (!fs.existsSync(ANTIGRAVITY_BIN)) return fail(`未找到 Antigravity 可执行文件: ${ANTIGRAVITY_BIN}`);
+  const started = await launchAntigravity(config.cdpPort);
+  if (!started.ok) return fail(started.error || 'Antigravity 启动失败');
+  let result;
   for (let i = 0; i < 20; i++) {
-    await new Promise((r) => setTimeout(r, 600));
+    await new Promise(resolve => setTimeout(resolve, 600));
     const port = await discoverCdpPort(config.cdpPort);
-    if (port) {
-      const res = await injectOnce(port);
-      console.log(
-        `Antigravity 已启动并完成汉化注入（端口 ${port}，${res.injected} 个页面）。`
-      );
-      return;
-    }
+    if (!port) continue;
+    result = await injectOnce(port);
+    if (result.reason !== 'no-targets' && result.reason !== 'cdp-unavailable') break;
   }
-  console.log(
-    '已触发启动。若原本已有未带调试端口的 Antigravity 实例在运行，请先完全退出 Antigravity 再重新打开。'
-  );
+  if (result) reportInjection(result);
+  else fail('等待 Antigravity 调试端口超时，请完全退出后再运行 launch。');
 }
 
 function resolveStableNodePath() {
@@ -164,7 +186,7 @@ function resolveStableNodePath() {
   return process.execPath;
 }
 
-function cmdInstall() {
+async function cmdInstall() {
   fs.mkdirSync(path.dirname(LAUNCH_AGENT_PATH), { recursive: true });
   fs.mkdirSync(path.dirname(LOG_FILE), { recursive: true });
   const nodeBin = resolveStableNodePath();
@@ -192,28 +214,28 @@ function cmdInstall() {
 </dict>
 </plist>
 `;
+  if (agentState() !== '未加载') {
+    launchctl('unload', LAUNCH_AGENT_PATH);
+    if (!(await waitForAgent('未加载'))) return fail('原服务仍已加载，已停止安装');
+  }
   fs.writeFileSync(LAUNCH_AGENT_PATH, plist, 'utf8');
-  spawnSync('launchctl', ['unload', LAUNCH_AGENT_PATH], { stdio: 'ignore' });
-  const loadRes = spawnSync('launchctl', ['load', LAUNCH_AGENT_PATH], {
-    encoding: 'utf8',
-  });
-
-  console.log('安装完成：');
-  console.log(`- 后台守护服务已配置并启动: ${LAUNCH_AGENT_PATH} (exit ${loadRes.status})`);
+  launchctl('load', LAUNCH_AGENT_PATH);
+  if (!(await waitForAgent('运行中'))) return fail('配置已写入，未确认守护服务运行，请检查后台日志');
+  console.log(`安装完成，后台守护服务已启动: ${LAUNCH_AGENT_PATH}`);
   console.log('- 不会创建任何多余的 .app 图标，也不会修改原版 Antigravity.app。');
   console.log('- 提示：退出当前已打开的 Antigravity 后，直接从 Dock/启动台正常打开原版 Antigravity 即可自动汉化。');
 }
 
 async function cmdUninstall() {
   saveConfig({ locale: 'en' });
-  await injectOnce().catch(() => {});
-
-  if (fs.existsSync(LAUNCH_AGENT_PATH)) {
-    spawnSync('launchctl', ['unload', LAUNCH_AGENT_PATH], { stdio: 'ignore' });
-    fs.unlinkSync(LAUNCH_AGENT_PATH);
-    console.log(`已移除 LaunchAgent: ${LAUNCH_AGENT_PATH}`);
+  const result = await injectOnce();
+  if (!result.ok && result.reason !== 'no-cdp-port') reportInjection(result, '英文设置');
+  if (agentState() !== '未加载') {
+    launchctl('unload', LAUNCH_AGENT_PATH);
+    if (!(await waitForAgent('未加载'))) return fail('服务仍已加载，已保留 LaunchAgent 文件');
   }
-  console.log('卸载完成，未修改过 Antigravity 原程序。');
+  if (fs.existsSync(LAUNCH_AGENT_PATH)) fs.unlinkSync(LAUNCH_AGENT_PATH);
+  console.log('已移除后台服务。若窗口仍有插件界面，请退出并重新打开 Antigravity。');
 }
 
 async function cmdSyncDict() {
@@ -231,13 +253,11 @@ async function cmdSyncDict() {
 }
 
 function cmdCheck() {
+  const src = path.join(ROOT_DIR, 'src');
   const filesToSyntaxCheck = [
     path.join(ROOT_DIR, 'cli.mjs'),
-    path.join(ROOT_DIR, 'src', 'cdp.mjs'),
-    path.join(ROOT_DIR, 'src', 'accounts.mjs'),
-    path.join(ROOT_DIR, 'src', 'daemon.mjs'),
-    path.join(ROOT_DIR, 'src', 'account-access.mjs'),
-    path.join(ROOT_DIR, 'src', 'injector.js'),
+    ...fs.readdirSync(src, { recursive: true }).filter(file => /\.m?js$/.test(file))
+      .sort().map(file => path.join(src, file)),
   ];
   for (const file of filesToSyntaxCheck) {
     const res = spawnSync(process.execPath, ['--check', file], { encoding: 'utf8' });
@@ -364,96 +384,91 @@ async function cmdAccount(sub, rest) {
 
 const [, , cmd, arg, ...restArgs] = process.argv;
 
-switch (cmd) {
-  case 'launch':
-    await cmdLaunch();
-    break;
-  case 'inject': {
-    const res = await injectOnce();
-    console.log(
-      res.ok
-        ? `已注入 ${res.injected} 个页面（端口 ${res.port}）。`
-        : '未检测到 CDP 端口，请重新打开 Antigravity 或运行 launch。'
-    );
-    break;
-  }
-  case 'daemon':
-    await runDaemon();
-    break;
-  case 'lang':
-    await cmdLang(arg);
-    break;
-  case 'fx': {
-    if (arg !== 'on' && arg !== 'off') {
-      console.log(`当前动画特效: ${loadConfig().effects !== false ? '开启' : '关闭'}（用法: node cli.mjs fx on|off）`);
+async function main() {
+  switch (cmd) {
+    case 'launch':
+      await cmdLaunch();
+      break;
+    case 'inject':
+      reportInjection(await injectOnce());
+      break;
+    case 'daemon':
+      await runDaemon();
+      break;
+    case 'lang':
+      await cmdLang(arg);
+      break;
+    case 'fx': {
+      if (arg && arg !== 'on' && arg !== 'off') {
+        fail('fx 仅支持 on 或 off');
+        break;
+      }
+      if (!arg) {
+        console.log(`当前动画特效: ${loadConfig().effects !== false ? '开启' : '关闭'}（用法: node cli.mjs fx on|off）`);
+        break;
+      }
+      await applySetting({ effects: arg === 'on' }, `动画特效设置 ${arg}`);
       break;
     }
-    saveConfig({ effects: arg === 'on' });
-    const res = await injectOnce();
-    console.log(
-      res.ok
-        ? `已${arg === 'on' ? '开启' : '关闭'}动画特效，并即时应用到 ${res.injected} 个页面。`
-        : `已保存动画特效设置（${arg}）。`
-    );
-    break;
-  }
-  case 'video': {
-    if (!arg) {
+    case 'video': {
+      if (!arg) {
+        const cfg = loadConfig();
+        console.log(`当前背景媒体: ${cfg.bgEnabled !== false && cfg.bgCurrentPath ? cfg.bgCurrentPath : '未开启'}（用法: node cli.mjs video <图片或视频路径|off>）`);
+        break;
+      }
+      if (arg === 'off') {
+        await applySetting({ bgEnabled: false }, '关闭背景媒体的设置');
+        break;
+      }
+      const resolved = path.resolve(arg);
+      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile() || !getMediaType(resolved)) {
+        fail(`媒体文件不存在或格式不支持: ${resolved}`);
+        break;
+      }
       const cfg = loadConfig();
-      console.log(`当前背景媒体: ${cfg.bgEnabled !== false && cfg.bgCurrentPath ? cfg.bgCurrentPath : '未开启'}（用法: node cli.mjs video <图片或视频路径|off>）`);
+      const nextItems = Array.from(new Set([...(cfg.bgItems || []), resolved]));
+      await applySetting({ bgEnabled: true, bgCurrentPath: resolved, bgItems: nextItems }, `背景媒体 ${resolved}`);
       break;
     }
-    if (arg === 'off') {
-      saveConfig({ bgEnabled: false });
-      const res = await injectOnce();
-      console.log(res.ok ? `已关闭背景媒体（${res.injected} 个页面）。` : '已关闭背景媒体。');
+    case 'opacity': {
+      const val = Number(arg);
+      if (!Number.isFinite(val) || val < 0.02 || val > 0.85) {
+        fail('请提供 0.02 ~ 0.85 之间的数字，例如: node cli.mjs opacity 0.22');
+        break;
+      }
+      await applySetting({ bgOpacity: val }, `透明度 ${val}`);
       break;
     }
-    const resolved = path.resolve(arg);
-    if (!fs.existsSync(resolved)) {
-      console.error(`媒体文件不存在: ${resolved}`);
-      process.exit(1);
-    }
-    const cfg = loadConfig();
-    const nextItems = Array.from(new Set([...(cfg.bgItems || []), resolved]));
-    saveConfig({ bgEnabled: true, bgCurrentPath: resolved, bgItems: nextItems });
-    const res = await injectOnce();
-    console.log(res.ok ? `已启用背景媒体: ${resolved}（${res.injected} 个页面）。` : `已保存背景媒体: ${resolved}`);
-    break;
+    case 'status':
+      await cmdStatus();
+      break;
+    case 'install':
+      await cmdInstall();
+      break;
+    case 'uninstall':
+      await cmdUninstall();
+      break;
+    case 'sync-dict':
+      await cmdSyncDict();
+      break;
+    case 'check':
+      cmdCheck();
+      break;
+    case 'account':
+      await cmdAccount(arg, restArgs);
+      break;
+    case 'accounts':
+      await cmdAccount('list', []);
+      break;
+    default:
+      if (cmd && !['help', '--help', '-h'].includes(cmd)) fail('未知命令');
+      printHelp();
+      break;
   }
-  case 'opacity': {
-    const val = Number.parseFloat(arg);
-    if (Number.isNaN(val) || val < 0.02 || val > 0.85) {
-      console.error('请提供 0.02 ~ 0.85 之间的数字，例如: node cli.mjs opacity 0.22');
-      process.exit(1);
-    }
-    saveConfig({ bgOpacity: val });
-    const res = await injectOnce();
-    console.log(res.ok ? `已将背景透明度调整为 ${Math.round(val * 100)}%（${res.injected} 个页面）。` : `已保存透明度 ${val}。`);
-    break;
-  }
-  case 'status':
-    await cmdStatus();
-    break;
-  case 'install':
-    cmdInstall();
-    break;
-  case 'uninstall':
-    await cmdUninstall();
-    break;
-  case 'sync-dict':
-    await cmdSyncDict();
-    break;
-  case 'check':
-    cmdCheck();
-    break;
-  case 'account':
-    await cmdAccount(arg, restArgs);
-    break;
-  case 'accounts':
-    await cmdAccount('list', []);
-    break;
-  default:
-    printHelp();
-    break;
+}
+
+try {
+  await main();
+} catch (err) {
+  fail(err.message);
 }

@@ -1,12 +1,17 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { findMainAntigravityProcess, canRestartForAccounts, quitAntigravity, launchAntigravity } from './lifecycle.mjs';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { createSession, allowRequest, readJsonBody, parseByteRange, createTelemetryReader } from './local-service.mjs';
+import { accountJobBusy, runAccountJob } from './account-jobs.mjs';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CdpClient, discoverCdpPort, listTargets } from './cdp.mjs';
+import { CdpClient, discoverCdpPort, listTargets, guardInjection } from './cdp.mjs';
 import { createAccountManager } from './accounts.mjs';
 
+const execute = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(__dirname, '..');
 export const DICT_DIR = path.join(ROOT_DIR, 'dict');
@@ -21,8 +26,7 @@ export const OPS_HTML_FILE = path.join(__dirname, 'ops.html');
 export const UPSTREAM_DICT_URL =
   'https://raw.githubusercontent.com/CHANPAJN/antigravity-langpack/main/dict/base.zh-CN.json';
 export const BUILTIN_BG_DIR = path.join(ROOT_DIR, 'assets', 'backgrounds');
-export const ANTIGRAVITY_BIN =
-  '/Applications/Antigravity.app/Contents/MacOS/Antigravity';
+export { ANTIGRAVITY_BIN, hasPendingAccountQuery, launchAntigravity, quitAntigravity } from './lifecycle.mjs';
 
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.jfif', '.webp', '.gif', '.svg', '.avif', '.bmp']);
 const VIDEO_EXTS = new Set(['.mp4', '.webm', '.mov']);
@@ -234,7 +238,7 @@ function isAllowedMediaPath(filePath, config) {
   return false;
 }
 
-function pickMacFiles() {
+async function pickMacFiles() {
   const script = `
     set chosenFiles to choose file with prompt "选择背景图片或动态视频" of type {"public.image", "public.movie"} with multiple selections allowed
     set outList to {}
@@ -244,21 +248,21 @@ function pickMacFiles() {
     set AppleScript's text item delimiters to linefeed
     return outList as text
   `;
-  const res = spawnSync('osascript', ['-e', script], { encoding: 'utf8' });
-  if (res.status !== 0 || !res.stdout) return [];
+  const res = await execute('/usr/bin/osascript', ['-e', script], { encoding: 'utf8' }).catch(() => ({}));
+  if (!res.stdout) return [];
   return res.stdout
     .split(/\r?\n/)
     .map((s) => s.trim())
     .filter((s) => s && getMediaType(s) && fs.existsSync(s));
 }
 
-function pickMacFolder() {
+async function pickMacFolder() {
   const script = `
     set chosenFolder to choose folder with prompt "选择包含背景图片或视频的文件夹"
     return POSIX path of chosenFolder
   `;
-  const res = spawnSync('osascript', ['-e', script], { encoding: 'utf8' });
-  if (res.status !== 0 || !res.stdout) return null;
+  const res = await execute('/usr/bin/osascript', ['-e', script], { encoding: 'utf8' }).catch(() => ({}));
+  if (!res.stdout) return null;
   const folder = res.stdout.trim().replace(/\/+$/, '');
   return folder && fs.existsSync(folder) ? folder : null;
 }
@@ -291,27 +295,6 @@ export function loadCustomCss(config) {
     // ignore read errors
   }
   return '';
-}
-
-function readJsonBody(req) {
-  return new Promise((resolve, reject) => {
-    let body = '';
-    req.on('data', (chunk) => {
-      body += chunk;
-      if (body.length > 16384) {
-        req.destroy();
-        reject(new Error('Body too large'));
-      }
-    });
-    req.on('end', () => {
-      try {
-        resolve(JSON.parse(body || '{}'));
-      } catch (err) {
-        reject(err);
-      }
-    });
-    req.on('error', reject);
-  });
 }
 
 const BRAIN_DIR = path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
@@ -426,7 +409,6 @@ export function readTokenUsageSummary() {
   todayDate.setHours(0, 0, 0, 0);
   const todayStart = todayDate.getTime();
   const fiveHoursAgo = now - 5 * 3600 * 1000;
-  const sevenDaysAgo = now - 7 * 86400 * 1000;
   const baseline5h = 5_000_000;
   const baseline7d = 35_000_000;
 
@@ -448,8 +430,10 @@ export function readTokenUsageSummary() {
   // 初始化近 7 天每日槽位（按本机日期）
   const dailyMap = new Map();
   for (let i = 6; i >= 0; i--) {
-    const dayTs = todayStart - i * 86400 * 1000;
-    const key = formatLocalDayKey(dayTs);
+    // Local dates may span 23 or 25 hours at a daylight-saving transition.
+    const day = new Date(todayStart);
+    day.setDate(todayDate.getDate() - i);
+    const key = formatLocalDayKey(day);
     dailyMap.set(key, {
       date: key,
       label: key.slice(5),
@@ -475,9 +459,13 @@ export function readTokenUsageSummary() {
         seenPaths.add(logPath);
         scannedFiles += 1;
         const rows = parseTranscriptUsageRows(logPath, st.mtimeMs, st.size);
-        if (rows.length > 0) sessionsCount += 1;
-
+        let seenSession = false;
         for (const row of rows) {
+          if (row.ts > now) continue;
+          if (!seenSession) {
+            sessionsCount += 1;
+            seenSession = true;
+          }
           requestsCount += 1;
           totalInputTokens += row.inputTokens;
           totalCacheReadTokens += row.cacheReadTokens;
@@ -506,13 +494,6 @@ export function readTokenUsageSummary() {
 
           const dayKey = formatLocalDayKey(row.ts);
           const dayBucket = dailyMap.get(dayKey);
-          if (dayBucket) {
-            dayBucket.requests += 1;
-            dayBucket.allTokens += rowAll;
-            dayBucket.realTokens += row.realTokens;
-            dayBucket.costUsd += rowCost.actual;
-          }
-
           if (row.ts >= todayStart) {
             todayWin.requests += 1;
             todayWin.inputTokens += row.inputTokens;
@@ -532,7 +513,12 @@ export function readTokenUsageSummary() {
               win5h.oldestTs = row.ts;
             }
           }
-          if (row.ts >= sevenDaysAgo) {
+          if (dayBucket) {
+            dayBucket.requests += 1;
+            dayBucket.allTokens += rowAll;
+            dayBucket.realTokens += row.realTokens;
+            dayBucket.costUsd += rowCost.actual;
+
             win7d.requests += 1;
             win7d.inputTokens += row.inputTokens;
             win7d.cacheReadTokens += row.cacheReadTokens;
@@ -621,7 +607,7 @@ export function readTokenUsageSummary() {
       hint: poetic.hint,
       loadPercent,
     },
-    scopeNote: '仅统计本机已保存会话日志；滑动比例基于本地参考基准，非服务端隐藏配额',
+    scopeNote: '仅统计本机日志。近 7 天含今天与此前 6 个本地自然日，比例按本地参考基准估算。',
   };
 }
 
@@ -645,110 +631,72 @@ function mapToolToActivity(toolName) {
   return { state: 'thinking', label: '处理任务中...' };
 }
 
+function readLatestLogWindow() {
+  let latestFile;
+  let latestMtime = 0;
+  for (const entry of fs.readdirSync(BRAIN_DIR, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const file = path.join(BRAIN_DIR, entry.name, '.system_generated', 'logs', 'transcript.jsonl');
+    try {
+      const st = fs.statSync(file);
+      if (st.isFile() && st.mtimeMs > latestMtime) {
+        latestMtime = st.mtimeMs;
+        latestFile = file;
+      }
+    } catch {
+      // A conversation may not have a transcript yet.
+    }
+  }
+  if (!latestFile) return null;
+
+  const fd = fs.openSync(latestFile, 'r');
+  let text;
+  try {
+    const { size } = fs.fstatSync(fd);
+    const buf = Buffer.alloc(Math.min(size, 96 * 1024));
+    const n = fs.readSync(fd, buf, 0, buf.length, size - buf.length);
+    text = buf.toString('utf8', 0, n);
+  } finally {
+    fs.closeSync(fd);
+  }
+  const entries = [];
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trimStart().startsWith('{')) continue;
+    try {
+      entries.push(JSON.parse(line));
+    } catch {
+      // The first or last line can be incomplete.
+    }
+  }
+  if (!entries.length) return null;
+  const latest = entries.at(-1);
+  const eventTime = Date.parse(latest.created_at || '');
+  const updatedAt = Number.isFinite(eventTime) ? Math.min(eventTime, latestMtime) : latestMtime;
+  const updatedAgoSec = Math.max(0, Math.floor((Date.now() - updatedAt) / 1000));
+  return { entries, latest, updatedAgoSec };
+}
+
+function describeActivity(snapshot) {
+  const idle = { ok: true, state: 'idle', label: '喝咖啡待机中', tool: '', updatedAgoSec: 999 };
+  if (!snapshot) return idle;
+  const { latest, updatedAgoSec } = snapshot;
+  const base = { ...idle, updatedAgoSec, model: latest.model || '' };
+  if (updatedAgoSec > 25) return { ...base, label: '摸鱼休息中' };
+  if (latest.type === 'USER_INPUT') return { ...base, state: 'thinking', label: '思考方案中...' };
+  if (latest.type === 'PLANNER_RESPONSE') {
+    const tools = Array.isArray(latest.tool_calls) ? latest.tool_calls : [];
+    const tool = tools.find(t => typeof t?.name === 'string' && t.name !== 'update_focus' && t.name !== 'update_steps');
+    if (tool) return { ...base, ...mapToolToActivity(tool.name), tool: tool.name };
+    if (latest.content && updatedAgoSec >= 6) return base;
+  }
+  return { ...base, state: 'thinking', label: '整理回复中...' };
+}
+
 export function readLatestAgentStatus() {
   try {
-    if (!fs.existsSync(BRAIN_DIR)) {
-      return { ok: true, state: 'idle', label: '喝咖啡待机中', tool: '', updatedAgoSec: 999 };
-    }
-    let latestFile = null;
-    let latestMtime = 0;
-    for (const entry of fs.readdirSync(BRAIN_DIR, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      const logPath = path.join(BRAIN_DIR, entry.name, '.system_generated', 'logs', 'transcript.jsonl');
-      try {
-        const st = fs.statSync(logPath);
-        if (st.mtimeMs > latestMtime) {
-          latestMtime = st.mtimeMs;
-          latestFile = logPath;
-        }
-      } catch {
-        // ignore missing transcript
-      }
-    }
-    if (!latestFile) {
-      return { ok: true, state: 'idle', label: '喝咖啡待机中', tool: '', updatedAgoSec: 999 };
-    }
-
-    const updatedAgoSec = Math.max(0, Math.round((Date.now() - latestMtime) / 1000));
-    const stat = fs.statSync(latestFile);
-    const readSize = Math.min(stat.size, 24576);
-    const fd = fs.openSync(latestFile, 'r');
-    const buf = Buffer.alloc(readSize);
-    fs.readSync(fd, buf, 0, readSize, Math.max(0, stat.size - readSize));
-    fs.closeSync(fd);
-
-    const lines = buf
-      .toString('utf8')
-      .split(/\r?\n/)
-      .filter((l) => l.trim().startsWith('{'));
-    const recent = [];
-    for (let i = lines.length - 1; i >= 0 && recent.length < 6; i--) {
-      try {
-        recent.push(JSON.parse(lines[i]));
-      } catch {
-        // ignore truncated first line
-      }
-    }
-    if (recent.length === 0) {
-      return { ok: true, state: 'idle', label: '喝咖啡待机中', tool: '', updatedAgoSec };
-    }
-
-    const latest = recent[0];
-    // 如果最后一次响应已经输出正文且无工具调用，且超过 6 秒未再更新，视为待机
-    if (
-      latest.type === 'PLANNER_RESPONSE' &&
-      (!latest.tool_calls || latest.tool_calls.length === 0) &&
-      latest.content &&
-      updatedAgoSec >= 6
-    ) {
-      return {
-        ok: true,
-        state: 'idle',
-        label: '喝咖啡待机中',
-        tool: '',
-        model: latest.model || '',
-        updatedAgoSec,
-      };
-    }
-
-    // 如果超过 25 秒没有任何日志写入，回到待机
-    if (updatedAgoSec > 25) {
-      return { ok: true, state: 'idle', label: '摸鱼休息中', tool: '', updatedAgoSec };
-    }
-
-    if (latest.type === 'USER_INPUT') {
-      return { ok: true, state: 'thinking', label: '思考方案中...', tool: '', updatedAgoSec };
-    }
-
-    // 查找最近一条带 tool_calls 的 PLANNER_RESPONSE
-    for (const item of recent) {
-      if (item.type === 'PLANNER_RESPONSE' && Array.isArray(item.tool_calls) && item.tool_calls.length > 0) {
-        const meaningful = item.tool_calls.find(
-          (t) => t.name && t.name !== 'update_focus' && t.name !== 'update_steps'
-        );
-        const toolName = (meaningful || item.tool_calls[item.tool_calls.length - 1]).name || '';
-        const act = mapToolToActivity(toolName);
-        return {
-          ok: true,
-          state: act.state,
-          label: act.label,
-          tool: toolName,
-          model: item.model || '',
-          updatedAgoSec,
-        };
-      }
-    }
-
-    return {
-      ok: true,
-      state: 'thinking',
-      label: '整理回复中...',
-      tool: '',
-      model: latest.model || '',
-      updatedAgoSec,
-    };
+    return describeActivity(readLatestLogWindow());
   } catch {
-    return { ok: true, state: 'idle', label: '喝咖啡待机中', tool: '', updatedAgoSec: 999 };
+    return describeActivity(null);
   }
 }
 
@@ -762,8 +710,8 @@ export function readAgentTelemetry() {
     { id: '06', name: 'Planner', state: 'idle' },
     { id: '07', name: 'Browser', state: 'idle' },
     { id: '08', name: 'Subagent', state: 'idle' },
-    { id: '09', name: 'MediaBus', state: 'running' },
-    { id: '10', name: 'ThemeCSS', state: 'running' },
+    { id: '09', name: 'MediaBus', state: 'idle' },
+    { id: '10', name: 'ThemeCSS', state: 'idle' },
     { id: '11', name: 'Verify', state: 'idle' },
     { id: '12', name: 'Archive', state: 'idle' },
   ];
@@ -774,94 +722,50 @@ export function readAgentTelemetry() {
     label: 'STANDBY',
     activityLevel: 0.35,
     kpi: {
-      totalSteps: 0,
+      totalSteps: null,
       toolCallsCount: 0,
-      activeAgents: 2,
-      totalAgents: 12,
+      activeAgents: 0,
+      totalAgents: defaultRoster.length,
       inputTokens: 0,
-      outputTokens: 0,
+      outputTokens: null,
       cacheTokens: 0,
-      model: 'antigravity',
-      updatedAgoSec: 999,
+      model: '',
+      updatedAgoSec: null,
     },
-    sources: [
-      { id: 'SYS-01', name: 'daemon.mjs', progress: 0.92, kind: 'SYS' },
-      { id: 'SYS-02', name: 'injector.js', progress: 0.88, kind: 'SYS' },
-      { id: 'SYS-03', name: 'config.json', progress: 1.0, kind: 'CFG' },
-      { id: 'SYS-04', name: 'cdp-stream', progress: 0.95, kind: 'NET' },
-    ],
+    sources: [],
     events: [],
     runtimeCode: {
-      file: 'daemon.mjs · 09 MediaBus',
-      lines: [
-        '// Antigravity Agent Ops Dispatch Center',
-        '// Listening on local transcript & CDP event stream...',
-      ],
+      file: '—',
+      lines: ['// Waiting for local transcript data...'],
     },
     roster: defaultRoster,
   };
 
   try {
-    if (!fs.existsSync(BRAIN_DIR)) return fallback;
-    let latestFile = null;
-    let latestMtime = 0;
-    for (const entry of fs.readdirSync(BRAIN_DIR, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      const logPath = path.join(BRAIN_DIR, entry.name, '.system_generated', 'logs', 'transcript.jsonl');
-      try {
-        const st = fs.statSync(logPath);
-        if (st.mtimeMs > latestMtime) {
-          latestMtime = st.mtimeMs;
-          latestFile = logPath;
-        }
-      } catch {
-        // ignore
-      }
-    }
-    if (!latestFile) return fallback;
-
-    const updatedAgoSec = Math.max(0, Math.round((Date.now() - latestMtime) / 1000));
-    const stat = fs.statSync(latestFile);
-    const readSize = Math.min(stat.size, 98304);
-    const fd = fs.openSync(latestFile, 'r');
-    const buf = Buffer.alloc(readSize);
-    fs.readSync(fd, buf, 0, readSize, Math.max(0, stat.size - readSize));
-    fs.closeSync(fd);
-
-    const rawLines = buf
-      .toString('utf8')
-      .split(/\r?\n/)
-      .filter((l) => l.trim().startsWith('{'));
-    const entries = [];
-    for (const line of rawLines) {
-      try {
-        entries.push(JSON.parse(line));
-      } catch {
-        // skip truncated boundary line
-      }
-    }
-    if (entries.length === 0) return fallback;
-
-    const status = readLatestAgentStatus();
+    const snapshot = readLatestLogWindow();
+    if (!snapshot) return fallback;
+    const { entries, latest, updatedAgoSec } = snapshot;
+    const status = describeActivity(snapshot);
     const sourcesMap = new Map();
     const events = [];
     let toolCallsCount = 0;
-    let totalSteps = entries[entries.length - 1]?.step_index || entries.length;
+    const totalSteps = Number.isSafeInteger(latest.step_index) ? latest.step_index : null;
     let inputTokens = 0;
-    let outputTokens = 0;
+    let outputTokens = null;
     let cacheTokens = 0;
-    let model = status.model || 'gemini-4';
-    let lastCodeTitle = 'runtime.log · 06 Planner';
+    let model = status.model || '';
+    let lastCodeTitle = '—';
     let lastCodeLines = [];
 
     const activeRosterStates = new Map();
     const tagFromTool = (name) => {
       const n = (name || '').toLowerCase();
-      if (n.includes('edit') || n.includes('write')) return { tag: 'EDIT', slot: '03', st: 'writing' };
+      if (n.includes('browser')) return { tag: 'WEB', slot: '07', st: 'running' };
+      if (n.includes('subagent')) return { tag: 'AGENT', slot: '08', st: 'running' };
+      if (n.includes('edit') || n.includes('write') || n.includes('replace')) return { tag: 'EDIT', slot: '03', st: 'writing' };
       if (n.includes('command') || n.includes('terminal')) return { tag: 'EXEC', slot: '04', st: 'running' };
       if (n.includes('read') || n.includes('list')) return { tag: 'READ', slot: '02', st: 'reading' };
       if (n.includes('search') || n.includes('web') || n.includes('tavily')) return { tag: 'FETCH', slot: '05', st: 'running' };
-      if (n.includes('browser') || n.includes('subagent')) return { tag: 'AGENT', slot: '08', st: 'running' };
       return { tag: 'BUILD', slot: '06', st: 'running' };
     };
 
@@ -871,10 +775,10 @@ export function readAgentTelemetry() {
       if (typeof item.output_tokens === 'number') outputTokens = item.output_tokens;
       if (typeof item.cache_read_tokens === 'number') cacheTokens = item.cache_read_tokens;
 
-      const ts = (item.created_at || '').slice(11, 19);
+      const ts = String(item.created_at || '').slice(11, 19);
       if (item.type === 'PLANNER_RESPONSE' && Array.isArray(item.tool_calls)) {
         for (const tc of item.tool_calls) {
-          if (!tc?.name || tc.name === 'update_focus' || tc.name === 'update_steps') continue;
+          if (typeof tc?.name !== 'string' || !tc.name || tc.name === 'update_focus' || tc.name === 'update_steps') continue;
           toolCallsCount++;
           const info = tagFromTool(tc.name);
           const args = tc.arguments || tc.args || {};
@@ -892,15 +796,22 @@ export function readAgentTelemetry() {
             text: `${tc.name} · ${targetLabel}`,
             ts,
           });
-          if (!sourcesMap.has(targetLabel)) {
-            sourcesMap.set(targetLabel, {
+          const sourceKey = args.Path ? String(args.Path) : targetLabel;
+          if (!sourcesMap.has(sourceKey)) {
+            sourcesMap.set(sourceKey, {
               id: `${info.tag.slice(0, 3)}-${String(sourcesMap.size + 1).padStart(2, '0')}`,
               name: targetLabel.slice(0, 22),
-              progress: 0.65 + ((sourcesMap.size * 13) % 35) / 100,
+              calls: 0,
               kind: info.tag,
             });
           }
-          activeRosterStates.set(info.slot, info.st);
+          const source = sourcesMap.get(sourceKey);
+          source.calls++;
+          // Keep the last 11 distinct sources in access order, even for repeated reads.
+          sourcesMap.delete(sourceKey);
+          sourcesMap.set(sourceKey, source);
+          // Only the most recent event may indicate current activity.
+          if (item === latest) activeRosterStates.set(info.slot, info.st);
           if (typeof args === 'object' && args !== null) {
             if (args.Replacement) {
               lastCodeTitle = `${targetLabel} · ${info.slot} ${info.tag}`;
@@ -922,23 +833,14 @@ export function readAgentTelemetry() {
     }
 
     const sources = Array.from(sourcesMap.values()).slice(-11);
-    while (sources.length < 8) {
-      const idx = sources.length + 1;
-      sources.push({
-        id: `SRC-0${idx}`,
-        name: ['transcript.jsonl', 'cdp-bridge.mjs', 'daemon.mjs', 'injector.js', 'config.json', 'base.zh-CN.json', 'ops.html', 'event-bus'][idx - 1],
-        progress: 0.72 + ((idx * 7) % 28) / 100,
-        kind: 'SYS',
-      });
+    if (latest.type === 'USER_INPUT' || (latest.type === 'PLANNER_RESPONSE' && !activeRosterStates.size)) {
+      activeRosterStates.set('06', 'running');
     }
-
-    const isLive = status.state !== 'idle' && updatedAgoSec <= 15;
+    const isLive = status.state !== 'idle' && updatedAgoSec <= 25;
     const roster = defaultRoster.map((r) => {
       if (isLive && activeRosterStates.has(r.id)) {
         return { ...r, state: activeRosterStates.get(r.id) };
       }
-      if (isLive && r.id === '06') return { ...r, state: 'running' };
-      if (r.id === '09' || r.id === '10') return { ...r, state: 'running' };
       return { ...r, state: 'idle' };
     });
     const activeAgents = roster.filter((r) => r.state !== 'idle').length;
@@ -975,36 +877,36 @@ export function readAgentTelemetry() {
   }
 }
 
-export function startMediaServer(port = 9223) {
-  const server = http.createServer(async (req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-    if (req.method === 'OPTIONS') {
-      res.writeHead(204);
-      res.end();
+export function startMediaServer(port = 9223, session = createSession()) {
+  const telemetry = createTelemetryReader();
+  let panelConnected = false;
+  async function handle(req, res) {
+    const host = req.headers.host;
+    const bound = server.address()?.port;
+    if (![`localhost:${bound}`, `127.0.0.1:${bound}`].includes(host) || !req.url?.startsWith('/') || req.url.startsWith('//')) {
+      res.writeHead(403).end();
       return;
     }
-
-    const parsedUrl = new URL(req.url || '/', `http://127.0.0.1:${port}`);
+    const parsedUrl = new URL(req.url, 'http://' + host);
     const urlPath = parsedUrl.pathname;
-
-    // 0. 实时 Agent 工作状态（供像素办公室 & 指挥大屏可视化使用）
-    if (urlPath === '/agent-status' && req.method === 'GET') {
-      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
-      res.end(JSON.stringify(readLatestAgentStatus()));
+    if (!allowRequest(req, res, parsedUrl, session)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: '请在 Antigravity 内重新打开 Studio' }));
+      return;
+    }
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204).end();
       return;
     }
 
-    if (urlPath === '/agent-telemetry' && req.method === 'GET') {
-      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
-      res.end(JSON.stringify(readAgentTelemetry()));
-      return;
-    }
-
-    if (urlPath === '/token-usage' && req.method === 'GET') {
-      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
-      res.end(JSON.stringify(readTokenUsageSummary()));
+    if (req.method === 'GET' && ['/agent-status', '/agent-telemetry', '/token-usage'].includes(urlPath)) {
+      const result = await telemetry.read(urlPath);
+      if (!panelConnected && result.ok && session.origins.has(req.headers.origin)) {
+        panelConnected = true;
+        console.log('[agy-zh] 已验证面板连接及统计服务');
+      }
+      res.writeHead(result.ok ? 200 : 503, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify(result));
       return;
     }
 
@@ -1020,11 +922,7 @@ export function startMediaServer(port = 9223) {
     }
 
     if (urlPath === '/open-ops' && req.method === 'POST') {
-      const child = spawn('open', [`http://127.0.0.1:${port}/ops`], {
-        detached: true,
-        stdio: 'ignore',
-      });
-      child.unref();
+      await execute('/usr/bin/open', [`http://127.0.0.1:${port}/ops`], { timeout: 10000 });
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true, url: `http://127.0.0.1:${port}/ops` }));
       return;
@@ -1034,14 +932,18 @@ export function startMediaServer(port = 9223) {
     if (urlPath === '/sync-dict' && req.method === 'POST') {
       try {
         const beforeCount = Object.keys(loadMergedDict()).length;
-        const curlRes = spawnSync('curl', ['-fsSL', '--max-time', '15', UPSTREAM_DICT_URL], {
+        const curlRes = await execute('/usr/bin/curl', ['-fsSL', '--max-time', '15', UPSTREAM_DICT_URL], {
           encoding: 'utf8',
           maxBuffer: 10 * 1024 * 1024,
         });
-        if (curlRes.status !== 0 || !curlRes.stdout) {
+        if (!curlRes.stdout) {
           throw new Error(curlRes.stderr?.trim() || `curl exit ${curlRes.status}`);
         }
         const parsed = JSON.parse(curlRes.stdout);
+        if (!parsed || Array.isArray(parsed) || typeof parsed !== 'object' ||
+            !Object.keys(parsed).length || Object.values(parsed).some(v => typeof v !== 'string')) {
+          throw new Error('词库格式不正确，保留原词库');
+        }
         fs.writeFileSync(BASE_DICT_FILE, JSON.stringify(parsed, null, 2) + '\n', 'utf8');
         const afterDict = loadMergedDict();
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1123,7 +1025,7 @@ export function startMediaServer(port = 9223) {
     if (urlPath === '/accounts' && req.method === 'GET') {
       try {
         const allowInteraction = parsedUrl.searchParams.get('interactive') === '1';
-        const result = accountManager.getStatus({ allowInteraction });
+        const result = await runAccountJob('getStatus', { allowInteraction });
         result.lastActionError = lastAccountError;
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
         res.end(JSON.stringify(result));
@@ -1137,7 +1039,7 @@ export function startMediaServer(port = 9223) {
     if (urlPath === '/accounts/save-current' && req.method === 'POST') {
       try {
         const body = await readJsonBody(req);
-        const result = accountManager.saveCurrent({ alias: body?.alias || '' });
+        const result = await runAccountJob('saveCurrent', { alias: body?.alias || '' });
         res.writeHead(result.ok ? 200 : 400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
         res.end(JSON.stringify(result));
       } catch (err) {
@@ -1150,7 +1052,7 @@ export function startMediaServer(port = 9223) {
     if (urlPath === '/accounts/rename' && req.method === 'POST') {
       try {
         const body = await readJsonBody(req);
-        const result = accountManager.renameAccount({ id: body?.id, alias: body?.alias });
+        const result = await runAccountJob('renameAccount', { id: body?.id, alias: body?.alias });
         res.writeHead(result.ok ? 200 : 400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
         res.end(JSON.stringify(result));
       } catch (err) {
@@ -1163,7 +1065,7 @@ export function startMediaServer(port = 9223) {
     if (urlPath === '/accounts/remove' && req.method === 'POST') {
       try {
         const body = await readJsonBody(req);
-        const result = accountManager.removeAccount({ id: body?.id });
+        const result = await runAccountJob('removeAccount', { id: body?.id });
         res.writeHead(result.ok ? 200 : 400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
         res.end(JSON.stringify(result));
       } catch (err) {
@@ -1180,20 +1082,20 @@ export function startMediaServer(port = 9223) {
       };
       try {
         const body = await readJsonBody(req);
-        if (accountManager.isSwitching()) {
+        if (accountJobBusy() || accountManager.isBusy()) {
           respond(409, { ok: false, error: '正在切换账号，请稍候' });
           return;
         }
         lastAccountError = '';
         // The manager holds its lock from preflight through quit and relaunch.
-        const onReady = async () => {
-          if (res.destroyed) throw new Error('操作已取消');
+        const onReady = () => {
+          if (res.destroyed) return false;
           respond(202, { ok: true, switching: true });
-          await sleep(150);
+          return true;
         };
         const result = urlPath === '/accounts/switch'
-          ? await accountManager.switchTo({ id: body?.id, onReady })
-          : await accountManager.addNewAccount({ onReady });
+          ? await runAccountJob('switchTo', { id: body?.id }, onReady)
+          : await runAccountJob('addNewAccount', {}, onReady);
         if (!res.headersSent) respond(result.ok ? 200 : 400, result);
         else if (!result.ok) {
           lastAccountError = result.error;
@@ -1223,7 +1125,7 @@ export function startMediaServer(port = 9223) {
 
     // 2. 原生文件选择器（添加单/多文件）
     if (urlPath === '/pick-file' && req.method === 'POST') {
-      const picked = pickMacFiles();
+      const picked = await pickMacFiles();
       const config = loadConfig();
       if (picked.length > 0) {
         const nextItems = Array.from(new Set([...(config.bgItems || []), ...picked]));
@@ -1248,7 +1150,7 @@ export function startMediaServer(port = 9223) {
 
     // 3. 原生文件夹选择器（绑定文件夹）
     if (urlPath === '/pick-folder' && req.method === 'POST') {
-      const folder = pickMacFolder();
+      const folder = await pickMacFolder();
       const config = loadConfig();
       if (folder) {
         const nextFolders = Array.from(
@@ -1403,6 +1305,7 @@ export function startMediaServer(port = 9223) {
       let stat;
       try {
         stat = fs.statSync(targetPath);
+        if (!stat.isFile()) throw new Error('Not a file');
       } catch {
         res.writeHead(404);
         res.end('File unreadable');
@@ -1410,7 +1313,7 @@ export function startMediaServer(port = 9223) {
       }
       const total = stat.size;
       const contentType = getContentType(targetPath);
-      const range = req.headers.range;
+      const range = req.method === 'GET' ? parseByteRange(req.headers.range, total) : null;
 
       const pipeFileStream = (stream) => {
         stream.on('error', () => {
@@ -1428,13 +1331,8 @@ export function startMediaServer(port = 9223) {
       };
 
       if (range) {
-        const match = range.match(/bytes=(\d*)-(\d*)/);
-        const start = match && match[1] ? Number.parseInt(match[1], 10) : 0;
-        const end =
-          match && match[2]
-            ? Math.min(Number.parseInt(match[2], 10), total - 1)
-            : total - 1;
-        if (start >= total || start > end) {
+        const { start, end } = range;
+        if (range.invalid) {
           res.writeHead(416, { 'Content-Range': `bytes */${total}` });
           res.end();
           return;
@@ -1454,29 +1352,38 @@ export function startMediaServer(port = 9223) {
           'Content-Type': contentType,
           'Cache-Control': 'no-cache',
         });
-        pipeFileStream(fs.createReadStream(targetPath));
+        if (req.method === 'HEAD') res.end();
+        else pipeFileStream(fs.createReadStream(targetPath));
       }
       return;
     }
 
     res.writeHead(404);
     res.end('Not Found');
+  }
+  const server = http.createServer((req, res) => {
+    handle(req, res).catch(() => {
+      if (!res.headersSent) res.writeHead(500);
+      res.end();
+    });
   });
 
+  server.on('close', telemetry.stop);
   server.on('error', (err) => {
     console.error(`[agy-zh] 本地媒体服务监听失败 (127.0.0.1:${port}):`, err.message);
   });
   server.listen(port, '127.0.0.1', () => {
-    console.log(`[agy-zh] 本地插件服务已启动: http://127.0.0.1:${port}`);
+    console.log(`[agy-zh] 本地插件服务已启动: http://127.0.0.1:${server.address().port}`);
   });
   return server;
 }
 
-export function buildInjectionExpression(config, dict) {
+export function buildInjectionExpression(config, dict, sessionKey) {
   const injectorSource = fs.readFileSync(INJECTOR_FILE, 'utf8').trim();
   const mediaPort = config.mediaPort || 9223;
   const lib = listMediaLibrary(config);
   const payload = JSON.stringify({
+    sessionKey,
     dict,
     locale: config.locale,
     floatingToggle: config.floatingToggle,
@@ -1499,146 +1406,38 @@ export function buildInjectionExpression(config, dict) {
   return `(${injectorSource})(${payload});`;
 }
 
-export async function injectOnce(port) {
-  const config = loadConfig();
+async function evaluateTarget(client, target, expression) {
+  const result = await client.evaluate(guardInjection(target, expression));
+  if (typeof result?.updated !== 'boolean') throw new Error('窗口已切换或未完成注入');
+}
+
+export async function injectOnce(port, { list = listTargets, Client = CdpClient, config = loadConfig() } = {}) {
   const cdpPort = port || (await discoverCdpPort(config.cdpPort));
-  if (!cdpPort) {
-    return { ok: false, reason: 'no-cdp-port', injected: 0 };
+  const summary = { ok: false, port: cdpPort, injected: 0, totalTargets: 0 };
+  if (!cdpPort) return { ...summary, reason: 'no-cdp-port' };
+  let targets;
+  try {
+    targets = await list(cdpPort, config.mediaPort || 9223);
+  } catch {
+    return { ...summary, reason: 'cdp-unavailable' };
   }
-
-  const targets = await listTargets(cdpPort, config.mediaPort || 9223);
-  const dict = loadMergedDict();
-  const expr = buildInjectionExpression(config, dict);
-  let injected = 0;
-
+  if (!targets.length) return { ...summary, reason: 'no-targets' };
+  summary.totalTargets = targets.length;
+  const expression = buildInjectionExpression(config, loadMergedDict());
   for (const target of targets) {
-    const client = new CdpClient(target.webSocketDebuggerUrl);
+    const client = new Client(target.webSocketDebuggerUrl);
     try {
       await client.connect();
-      await client.evaluate(expr);
-      injected++;
+      await evaluateTarget(client, target, expression);
+      summary.injected++;
     } catch {
-      // ignore transient target errors
+      // Include failures in the CLI summary without emitting private page details.
     } finally {
       client.close();
     }
   }
-  return { ok: true, port: cdpPort, totalTargets: targets.length, injected };
-}
-
-function parseEtimeSeconds(etimeStr) {
-  const trimmed = etimeStr.trim();
-  let days = 0;
-  let rest = trimmed;
-  if (trimmed.includes('-')) {
-    const [d, r] = trimmed.split('-');
-    days = Number.parseInt(d, 10) || 0;
-    rest = r;
-  }
-  const parts = rest.split(':').map((n) => Number.parseInt(n, 10) || 0);
-  if (parts.length === 2) {
-    return days * 86400 + parts[0] * 60 + parts[1];
-  }
-  if (parts.length === 3) {
-    return days * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2];
-  }
-  return Number.POSITIVE_INFINITY;
-}
-
-function findMainAntigravityProcess() {
-  const res = spawnSync('ps', ['-ax', '-o', 'pid=,etime=,command='], {
-    encoding: 'utf8',
-  });
-  if (res.status !== 0 || !res.stdout) return null;
-
-  for (const line of res.stdout.split(/\r?\n/)) {
-    const match = line.trim().match(/^(\d+)\s+([0-9:-]+)\s+(.+)$/);
-    if (!match) continue;
-    const pid = Number.parseInt(match[1], 10);
-    const etimeSec = parseEtimeSeconds(match[2]);
-    const cmd = match[3];
-    if (cmd.startsWith(ANTIGRAVITY_BIN) && !cmd.includes('--type=')) {
-      return {
-        pid,
-        etimeSec,
-        hasCdp: cmd.includes('--remote-debugging-port'),
-      };
-    }
-  }
-  return null;
-}
-
-export function hasPendingAccountQuery(pid, rows) {
-  const servers = new Set();
-  const clients = [];
-  for (const line of rows.split('\n')) {
-    const match = line.trim().match(/^(\d+)\s+(\d+)\s+(.+)$/);
-    if (!match) continue;
-    const [, child, parent, command] = match;
-    if (Number(parent) === pid && command === '/Applications/Antigravity.app/Contents/Resources/bin/language_server') {
-      servers.add(child);
-    }
-    if (command === '/usr/bin/security') clients.push(parent);
-  }
-  return clients.some(parent => Number(parent) === pid || servers.has(parent));
-}
-
-function canRestartForAccounts(pid) {
-  const result = spawnSync('ps', ['-ax', '-o', 'pid=,ppid=,comm='], { encoding: 'utf8' });
-  return result.status === 0 && !hasPendingAccountQuery(pid, result.stdout);
-}
-
-export async function quitAntigravity({ timeoutMs = 10000 } = {}) {
-  const initial = findMainAntigravityProcess();
-  if (!initial) return { ok: true, alreadyStopped: true };
-  if (!canRestartForAccounts(initial.pid)) {
-    return { ok: false, error: '无法确认钥匙串请求已结束，请先处理系统提示，已取消重启' };
-  }
-
-  try {
-    spawnSync('osascript', ['-e', 'tell application "Antigravity" to quit'], {
-      stdio: 'ignore',
-      timeout: 3000,
-    });
-  } catch {
-    // fallback to SIGTERM below
-  }
-
-  const startAt = Date.now();
-  let sentTerm = false;
-  while (Date.now() - startAt < timeoutMs) {
-    const proc = findMainAntigravityProcess();
-    if (!proc) return { ok: true };
-    if (!sentTerm && Date.now() - startAt >= 2500) {
-      sentTerm = true;
-      try {
-        process.kill(proc.pid, 'SIGTERM');
-      } catch {
-        // ignore if already gone
-      }
-    }
-    await sleep(250);
-  }
-
-  if (!findMainAntigravityProcess()) return { ok: true };
-  return {
-    ok: false,
-    error: 'Antigravity 未能在规定时间内退出，已取消切换以防凭据损坏',
-  };
-}
-
-export function launchAntigravity(cdpPort = 9222) {
-  const port = Number(cdpPort) || 9222;
-  const child = spawn(
-    'open',
-    ['-a', '/Applications/Antigravity.app', '--args', `--remote-debugging-port=${port}`],
-    {
-      detached: true,
-      stdio: 'ignore',
-    }
-  );
-  child.unref();
-  return { ok: true, port };
+  if (summary.injected === summary.totalTargets) return { ...summary, ok: true };
+  return { ...summary, reason: summary.injected ? 'partial' : 'injection-failed' };
 }
 
 let lastAccountError = '';
@@ -1651,15 +1450,16 @@ export const accountManager = createAccountManager({
 
 let blockedRelaunchPid = null;
 async function tryAutoRelaunchWithCdp(cdpPort) {
-  const proc = findMainAntigravityProcess();
-  if (!proc || proc.hasCdp) return false;
+  const proc = await findMainAntigravityProcess();
+  if (proc.state !== 'running' || proc.hasCdp) return false;
   if (proc.etimeSec > 20 || blockedRelaunchPid === proc.pid) return false;
-  if (!canRestartForAccounts(proc.pid)) {
+  if (!await canRestartForAccounts(proc.pid)) {
     blockedRelaunchPid = proc.pid;
     console.warn('[agy-zh] 钥匙串查询可能尚未结束，跳过本次自动重启');
     return false;
   }
 
+  if (accountJobBusy() || accountManager.isBusy()) return false;
   console.log(
     `[agy-zh] 检测到刚启动的无调试端口 Antigravity (PID ${proc.pid}, ${proc.etimeSec}s)，正在优雅重拉起以启用插件...`
   );
@@ -1671,19 +1471,23 @@ async function tryAutoRelaunchWithCdp(cdpPort) {
 
   for (let i = 0; i < 20; i++) {
     await sleep(250);
-    if (!findMainAntigravityProcess()) break;
+    const current = await findMainAntigravityProcess();
+    if (current.state === 'unknown') return false;
+    if (current.state === 'stopped') break;
   }
 
-  if (findMainAntigravityProcess()) {
+  if ((await findMainAntigravityProcess()).state !== 'stopped') {
     console.log('[agy-zh] 原进程未在预期时间内退出，跳过重拉起。');
     return false;
   }
 
-  launchAntigravity(cdpPort);
-  return true;
+  const result = await launchAntigravity(cdpPort);
+  if (!result.ok) console.error('[agy-zh]', result.error);
+  return result.ok;
 }
 
 export async function runDaemon() {
+  const session = createSession();
   const clients = new Map();
   let dirty = true;
   let cachedExpr = null;
@@ -1698,7 +1502,7 @@ export async function runDaemon() {
     if (!cachedExpr) {
       const cfg = loadConfig();
       const dict = loadMergedDict();
-      cachedExpr = buildInjectionExpression(cfg, dict);
+      cachedExpr = buildInjectionExpression(cfg, dict, session.key);
     }
     return cachedExpr;
   };
@@ -1727,45 +1531,47 @@ export async function runDaemon() {
   }
 
   const initialConfig = loadConfig();
-  const mediaServer = startMediaServer(initialConfig.mediaPort || 9223);
+  const mediaServer = startMediaServer(initialConfig.mediaPort || 9223, session);
+  await new Promise((resolve, reject) => {
+    mediaServer.once('listening', resolve);
+    mediaServer.once('error', reject);
+  });
 
   const disposeEntry = (entry) => {
     if (!entry) return;
-    if (entry.navTimer) {
-      clearTimeout(entry.navTimer);
-      entry.navTimer = null;
-    }
     entry.client.close();
   };
 
   const cleanupAll = () => {
+    session.origins.clear();
     for (const entry of clients.values()) {
       disposeEntry(entry);
     }
     clients.clear();
   };
 
-  process.on('SIGINT', () => {
+  let closing = false;
+  async function shutdown() {
+    if (closing) return;
+    closing = true;
     cleanupAll();
     mediaServer.close();
+    while (accountJobBusy()) await sleep(100);
     process.exit(0);
-  });
-  process.on('SIGTERM', () => {
-    cleanupAll();
-    mediaServer.close();
-    process.exit(0);
-  });
+  }
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
 
   console.log('[agy-zh] 守护进程已启动，正在监听 Antigravity CDP 端口...');
 
-  while (true) {
+  while (!closing) {
     const config = loadConfig();
     const port = await discoverCdpPort(config.cdpPort);
 
     if (!port) {
       cleanupAll();
       const now = Date.now();
-      if (config.autoRelaunchCdp && !accountManager.isSwitching() && now - lastRelaunchAt > 60000) {
+      if (config.autoRelaunchCdp && !accountJobBusy() && !accountManager.isBusy() && now - lastRelaunchAt > 60000) {
         const relaunched = await tryAutoRelaunchWithCdp(config.cdpPort);
         if (relaunched) {
           lastRelaunchAt = now;
@@ -1784,6 +1590,8 @@ export async function runDaemon() {
       continue;
     }
 
+    if (closing) break;
+    session.origins = new Set(targets.map(t => new URL(t.url).origin));
     const activeIds = new Set(targets.map((t) => t.id));
     for (const [id, entry] of clients.entries()) {
       if (!activeIds.has(id) || !entry.client.isOpen()) {
@@ -1801,7 +1609,7 @@ export async function runDaemon() {
     for (const target of targets) {
       if (!clients.has(target.id)) {
         const client = new CdpClient(target.webSocketDebuggerUrl);
-        const entry = { client, url: target.url, navTimer: null };
+        const entry = { client, url: target.url, navigated: false };
         try {
           await client.connect();
           await client.send('Page.enable').catch(() => {});
@@ -1812,22 +1620,22 @@ export async function runDaemon() {
               method === 'Runtime.executionContextCreated' &&
               params?.context?.auxData?.isDefault !== false;
             if (!isTopNav && !isMainCtx) return;
-            if (entry.navTimer) clearTimeout(entry.navTimer);
-            entry.navTimer = setTimeout(() => {
-              entry.navTimer = null;
-              if (!client.isOpen()) return;
-              client.evaluate(getLatestExpr()).catch(() => {});
-            }, 250);
+            // A navigated renderer must pass target and listener checks again.
+            entry.navigated = true;
           });
-          await client.evaluate(getLatestExpr());
+          await evaluateTarget(client, target, getLatestExpr());
           clients.set(target.id, entry);
+          console.log('[agy-zh] 已确认 Antigravity 窗口注入成功');
         } catch {
           disposeEntry(entry);
         }
-      } else if (shouldReinject) {
+      } else {
         const entry = clients.get(target.id);
+        if (!shouldReinject && !entry.navigated && entry.url === target.url) continue;
+        entry.navigated = false;
+        entry.url = target.url;
         try {
-          await entry.client.evaluate(getLatestExpr());
+          await evaluateTarget(entry.client, target, getLatestExpr());
         } catch {
           disposeEntry(entry);
           clients.delete(target.id);
