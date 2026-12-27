@@ -27,6 +27,7 @@ function makeMockKeychain(initial = {}) {
 
   return {
     supported: true,
+    checkAccess: () => ({ ok: true }),
     store,
     ops,
     failNextWrite(service) {
@@ -399,7 +400,7 @@ test('getStatus defaults allowInteraction=false and explicit actions pass true w
   }
 });
 
-test('isSwitching reflects active switch state and post-quit write failure still relaunches app', async () => {
+test('isSwitching reflects active switch state and post-quit write failure leaves app stopped', async () => {
   const fx = createTempFixture();
   try {
     const aliceToken = JSON.stringify({ id_token_email: 'alice@example.com', refresh_token: 'a' });
@@ -428,13 +429,13 @@ test('isSwitching reflects active switch state and post-quit write failure still
     const bob = mgr.saveCurrent({ alias: 'Bob' });
     keychain.store.set(`${ACTIVE_SERVICE}:${ACTIVE_ACCOUNT_LEGACY}`, Buffer.from(aliceToken));
 
-    // Fail the write to ACTIVE_SERVICE after quit succeeds; app must still relaunch
+    // Fail the write to ACTIVE_SERVICE after quit succeeds; app must stay stopped
     keychain.failNextWrite(ACTIVE_SERVICE);
-    const res = await mgr.switchTo({ id: bob.savedAccount.id, relaunch: true, skipBackup: true });
+    const res = await mgr.switchTo({ id: bob.savedAccount.id, relaunch: true });
     assert.equal(res.ok, false);
     assert.equal(duringQuit, true);
     assert.equal(mgr.isSwitching(), false);
-    assert.equal(launched, 1);
+    assert.equal(launched, 0);
   } finally {
     fx.cleanup();
   }
@@ -469,4 +470,127 @@ test('isAntigravityUiTarget respects custom mediaPort and excludes ops dashboard
     ),
     false
   );
+});
+
+function switchingFixture(t) {
+  const fx = createTempFixture();
+  t.after(fx.cleanup);
+  const slot = ACTIVE_SERVICE + ':' + ACTIVE_ACCOUNT_UNIFIED;
+  const token = (name, refresh = name) => Buffer.from(JSON.stringify({
+    unified: true, id_token_email: name + '@example.com', refresh_token: refresh,
+  }));
+  const keychain = makeMockKeychain({ [slot]: token('bob') });
+  const events = [];
+  const mgr = createAccountManager({ ...fx, keychain, lifecycle: {
+    async quitAntigravity() { events.push('quit'); return { ok: true }; },
+    launchAntigravity() { events.push('launch'); return { ok: true }; },
+  } });
+  fs.writeFileSync(unifiedFlagPath(fx.home), '');
+  const id = mgr.saveCurrent().savedAccount.id;
+  keychain.store.set(slot, token('alice'));
+  const alice = mgr.saveCurrent().savedAccount.id;
+  keychain.ops.length = 0;
+  return { ...fx, mgr, events, keychain, slot, token, id, alice };
+}
+
+test('changed login cannot silently replace a saved backup', async t => {
+  const { mgr, keychain, slot, token, id, alice, events } = switchingFixture(t);
+  keychain.store.set(slot, token('alice', 'different'));
+  assert.equal((await mgr.switchTo({ id })).ok, false);
+  assert.deepEqual(keychain.store.get(VAULT_SERVICE + ':' + alice), token('alice'));
+  assert.deepEqual(events, []);
+});
+
+test('login page without active credentials cannot trigger switch', async t => {
+  const { mgr, keychain, slot, id, events } = switchingFixture(t);
+  keychain.store.delete(slot);
+  assert.equal((await mgr.switchTo({ id })).ok, false);
+  assert.deepEqual(events, []);
+});
+
+test('a malformed session cannot replace an existing account', t => {
+  const { mgr, keychain, slot, token, alice } = switchingFixture(t);
+  keychain.store.set(slot, token('alice', ''));
+  assert.equal(mgr.saveCurrent().ok, false);
+  assert.deepEqual(keychain.store.get(VAULT_SERVICE + ':' + alice), token('alice'));
+});
+
+test('partition conflict blocks before quit and after write rolls back', async t => {
+  const { mgr, keychain, slot, token, id, events } = switchingFixture(t);
+  keychain.checkAccess = () => ({ ok: false });
+  assert.equal((await mgr.switchTo({ id })).ok, false);
+  assert.deepEqual(events, []);
+  keychain.checkAccess = () => ({ ok: keychain.store.get(slot).equals(token('alice')) });
+  assert.equal((await mgr.switchTo({ id })).ok, false);
+  assert.deepEqual(events, ['quit']);
+  assert.deepEqual(keychain.store.get(slot), token('alice'));
+});
+
+test('broken index cannot be replaced by an empty account list', t => {
+  const { mgr, accountsFile } = switchingFixture(t);
+  fs.writeFileSync(accountsFile, '{');
+  assert.throws(() => mgr.saveCurrent(), /清单/);
+  assert.equal(fs.readFileSync(accountsFile, 'utf8'), '{');
+});
+
+test('one switch owns preflight and cannot be bypassed during the HTTP response', async t => {
+  const { mgr, id, keychain, events, slot, token } = switchingFixture(t);
+  const result = await mgr.switchTo({ id, onReady: async () => {
+    assert.equal(mgr.isSwitching(), true);
+    assert.equal((await mgr.addNewAccount()).ok, false);
+    assert.equal((await mgr.switchTo({ id })).ok, false);
+    assert.equal(mgr.saveCurrent().ok, false);
+    assert.deepEqual(events, []);
+  } });
+  assert.equal(result.ok, true);
+  assert.deepEqual(events, ['quit', 'launch']);
+  assert.deepEqual(keychain.store.get(slot), token('bob'));
+  assert.equal(keychain.ops.filter(op => op.service === VAULT_SERVICE && op.account === id).length, 1);
+  assert.equal(keychain.ops.some(op => op.service === VAULT_SERVICE && op.op !== 'read'), false);
+});
+
+test('add-new restores first slot and flag when second removal fails', async t => {
+  const { mgr, keychain, slot, token, events, home, accountsFile } = switchingFixture(t);
+  const legacy = ACTIVE_SERVICE + ':' + ACTIVE_ACCOUNT_LEGACY;
+  keychain.store.set(legacy, token('alice'));
+  const before = fs.readFileSync(accountsFile);
+  const remove = keychain.remove;
+  keychain.remove = (s, a) => a === ACTIVE_ACCOUNT_UNIFIED ? { ok: false } : remove(s, a);
+  assert.equal((await mgr.addNewAccount()).ok, false);
+  assert.deepEqual(events, ['quit']);
+  assert.deepEqual(keychain.store.get(slot), token('alice'));
+  assert.deepEqual(keychain.store.get(legacy), token('alice'));
+  assert.equal(hasUnifiedFlag(home), true);
+  assert.deepEqual(fs.readFileSync(accountsFile), before);
+});
+
+test('denied vault access never retries or quits', async t => {
+  const { mgr, keychain, id, events } = switchingFixture(t);
+  keychain.setUnavailableRead(VAULT_SERVICE);
+  assert.equal((await mgr.switchTo({ id })).ok, false);
+  assert.equal(keychain.ops.length, 1);
+  assert.deepEqual(events, []);
+});
+
+test('Google sign-in page blocks switch and overwrite before HTTP request', async () => {
+  const source = fs.readFileSync(new URL('../src/injector.js', import.meta.url), 'utf8');
+  const methods = source.slice(source.indexOf('      googleLoginVisible() {'), source.indexOf('      translateDynamic(trimmed) {'));
+  let text = 'Sign in with Google';
+  const document = { querySelectorAll: () => [{ innerText: text, getClientRects: () => [1] }] };
+  const ui = Function('document', 'fetch', 'return ({' + methods + '})')(document, () => assert.fail('unexpected HTTP request'));
+  for (text of ['Sign in with Google', '使用 Google 账号登录', 'Log in to Antigravity']) {
+    for (const endpoint of ['/accounts/switch', '/accounts/save-current', '/accounts/add-new']) {
+      assert.equal((await ui.apiPost(endpoint)).ok, false);
+    }
+  }
+  text = 'Sign in to Google Drive';
+  assert.equal(ui.googleLoginVisible(), false);
+});
+
+test('pending system query only blocks relaunch of its own Antigravity process', async () => {
+  const { hasPendingAccountQuery } = await import('../src/daemon.mjs');
+  const rows = '9247 9205 /usr/bin/security\n9205 9146 /Applications/Antigravity.app/Contents/Resources/bin/language_server';
+  assert.equal(hasPendingAccountQuery(9146, rows), true);
+  assert.equal(hasPendingAccountQuery(9000, rows), false);
+  assert.equal(hasPendingAccountQuery(9146, rows.replace('/usr/bin/security', '/usr/bin/other')), false);
 });

@@ -1,3 +1,4 @@
+import { inspectAccountAccess } from './account-access.mjs';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
@@ -117,7 +118,7 @@ function extractMetaInternal(bufferOrText, depth = 0) {
     const rawRefresh =
       (parsed.token && typeof parsed.token === 'object' ? parsed.token.refresh_token : '') ||
       (typeof parsed.refresh_token === 'string' ? parsed.refresh_token : '');
-    let refreshHash = rawRefresh ? sha256Short(Buffer.from(rawRefresh, 'utf8')) : '';
+    let refreshHash = typeof rawRefresh === 'string' && rawRefresh.trim() ? sha256Short(Buffer.from(rawRefresh, 'utf8')) : '';
 
     if (typeof parsed.token === 'string' && parsed.token && depth < MAX_UNWRAP_DEPTH) {
       const inner = decodeStrictBase64(parsed.token);
@@ -247,7 +248,7 @@ export function buildMacKeychainReadScript() {
     "  const inStr = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(inData, $.NSUTF8StringEncoding)) || '';",
     '  const req = JSON.parse(inStr);',
     '  const allowInteraction = Boolean(req.allowInteraction);',
-    "  if (typeof $.SecKeychainSetUserInteractionAllowed === 'function') $.SecKeychainSetUserInteractionAllowed(allowInteraction);",
+    "  if (!allowInteraction && (typeof $.SecKeychainSetUserInteractionAllowed !== 'function' || $.SecKeychainSetUserInteractionAllowed(false) !== 0)) { console.log('OSStatus -25308'); $.exit(1); }",
     '  const service = $(String(req.service || ""));',
     '  const account = $(String(req.account || ""));',
     "  const kClass = toObj($.kSecClass) || $('class');",
@@ -383,7 +384,7 @@ export function buildMacKeychainWriteScript() {
   ].join('\n');
 }
 
-const MAC_KEYCHAIN_UNAVAILABLE_RE = /-25308|-25293|interaction not allowed|keychain.*locked/i;
+const MAC_KEYCHAIN_UNAVAILABLE_RE = /OSStatus\s+-128\b|-25308|-25293|interaction not allowed|keychain.*locked/i;
 
 export function createMacKeychainBackend({ runSpawn = spawnSync, platform = process.platform } = {}) {
   const isMac = platform === 'darwin';
@@ -392,6 +393,9 @@ export function createMacKeychainBackend({ runSpawn = spawnSync, platform = proc
 
   return {
     supported: isMac,
+    checkAccess(service, slot) {
+      return inspectAccountAccess(runSpawn, service, slot);
+    },
     read(service, account, { allowInteraction = false } = {}) {
       if (!isMac) {
         return { exists: false, unavailable: true, error: '当前仅支持 macOS 系统钥匙串' };
@@ -421,8 +425,8 @@ export function createMacKeychainBackend({ runSpawn = spawnSync, platform = proc
             unavailable: true,
             needsAuth: true,
             error: interactive
-              ? '钥匙串访问被拒绝或已锁定，请在系统弹窗中点「允许」或「始终允许」'
-              : '首次读取需授权访问 macOS 钥匙串：请点「↻ 刷新」或「保存/更新当前」并在弹窗中点「始终允许」',
+              ? '钥匙串访问被拒绝或已锁定，已停止本次操作，请先检查钥匙串状态'
+              : '暂时无法读取钥匙串，请确认登录后手动刷新',
           };
         }
         return {
@@ -521,7 +525,7 @@ export function createAccountManager({
 
   function loadState() {
     try {
-      if (!fs.existsSync(accountsFile)) {
+      if (!fs.statSync(accountsFile, { throwIfNoEntry: false })) {
         return { version: 1, activeId: '', accounts: [] };
       }
       const parsed = JSON.parse(fs.readFileSync(accountsFile, 'utf8'));
@@ -539,10 +543,14 @@ export function createAccountManager({
               lastUsedAt: typeof a.lastUsedAt === 'string' ? a.lastUsedAt : '',
             }))
         : [];
+      if (!Array.isArray(parsed?.accounts) || accounts.length !== parsed.accounts.length ||
+          new Set(accounts.map(a => a.id)).size !== accounts.length || parsed.version !== 1) {
+        throw new Error('invalid index');
+      }
       const activeId = typeof parsed?.activeId === 'string' ? parsed.activeId : '';
       return { version: 1, activeId, accounts };
     } catch {
-      return { version: 1, activeId: '', accounts: [] };
+      throw new Error('账号清单无法安全读取，已停止操作并保留原文件');
     }
   }
 
@@ -667,7 +675,7 @@ export function createAccountManager({
     };
   }
 
-  function saveActiveRecord(state, activeCred, { alias = '', createIfMissing = true } = {}) {
+  function saveActiveRecord(state, activeCred, { alias = '', automatic = false } = {}) {
     if (activeCred.unavailable) {
       return { ok: false, error: activeCred.error || '无法读取当前钥匙串凭据' };
     }
@@ -676,12 +684,27 @@ export function createAccountManager({
     }
 
     const meta = activeCred.meta || extractCredentialMeta(activeCred.buffer);
+    if (!meta.refreshHash) return { ok: false, error: '当前凭据不完整，请先完成 Google 登录' };
     let record = findMatchingAccount(state, meta);
+    if (record && automatic) {
+      // A rotated or revoked login must never silently replace the user's saved copy.
+      if (record.refreshHash !== meta.refreshHash) {
+        return { ok: false, error: '登录凭据已变化，已保留原备份。请确认 Google 登录成功后手动保存当前账号' };
+      }
+      const saved = keychain.read(VAULT_SERVICE, record.id, { allowInteraction: false });
+      try {
+        if (saved.unavailable || !saved.buffer || extractCredentialMeta(saved.buffer).refreshHash !== meta.refreshHash) {
+          return { ok: false, error: '当前账号备份无法核实，已停止操作。请确认登录后手动保存' };
+        }
+        return { ok: true, record: record, skipped: true };
+      } finally {
+        zeroBuffer(saved.buffer);
+      }
+    }
     const ts = now();
     const cleanedAlias = sanitizeAlias(alias);
 
     if (!record) {
-      if (!createIfMissing) return { ok: true, skipped: true };
       const newId = `acc_${randomBytes(6).toString('hex')}`;
       const writeRes = keychain.write(VAULT_SERVICE, newId, activeCred.buffer);
       if (!writeRes.ok) {
@@ -725,6 +748,7 @@ export function createAccountManager({
       switching,
       active: {
         exists: Boolean(activeCred?.exists),
+        needsLogin: !activeCred?.unavailable && !activeCred?.meta?.refreshHash,
         unavailable: Boolean(activeCred?.unavailable),
         needsAuth: Boolean(activeCred?.needsAuth),
         error: activeCred?.error || '',
@@ -754,7 +778,7 @@ export function createAccountManager({
     const state = loadState();
     const activeCred = readActiveCredential({ allowInteraction: true });
     try {
-      const saved = saveActiveRecord(state, activeCred, { alias, createIfMissing: true });
+      const saved = saveActiveRecord(state, activeCred, { alias });
       if (!saved.ok) return saved;
       const status = snapshotStatus(state, activeCred);
       return {
@@ -767,6 +791,7 @@ export function createAccountManager({
   }
 
   function renameAccount({ id, alias } = {}) {
+    if (switching) return { ok: false, error: '正在切换账号，请稍候' };
     const cleanId = typeof id === 'string' ? id.trim() : '';
     const cleanAlias = sanitizeAlias(alias);
     if (!cleanId) return { ok: false, error: '缺少账号 ID' };
@@ -792,6 +817,7 @@ export function createAccountManager({
 
     const activeCred = readActiveCredential();
     try {
+      if (activeCred.unavailable) return { ok: false, error: '无法确认当前账号，已取消移除' };
       const matched = activeCred.exists ? findMatchingAccount(state, activeCred.meta) : null;
       if (state.accounts[idx].id === state.activeId || (matched && matched.id === cleanId)) {
         return { ok: false, error: '请先切换到其他账号后再移除当前账号' };
@@ -808,41 +834,83 @@ export function createAccountManager({
     }
   }
 
-  function validateSwitchTarget(id) {
-    const cleanId = typeof id === 'string' ? id.trim() : '';
-    if (!cleanId) return { ok: false, error: '缺少目标账号 ID' };
-    const state = loadState();
-    const target = state.accounts.find((a) => a.id === cleanId);
-    if (!target) return { ok: false, error: '未找到目标账号' };
-    const vaultRes = keychain.read(VAULT_SERVICE, cleanId, { allowInteraction: true });
-    if (vaultRes.unavailable) {
-      return { ok: false, error: vaultRes.error || '无法读取目标账号备份凭据' };
-    }
-    if (!vaultRes.exists || !vaultRes.buffer) {
-      return { ok: false, error: '目标账号的钥匙串备份不存在，请重新登录并保存该账号' };
-    }
-    zeroBuffer(vaultRes.buffer);
-    return { ok: true, target };
+  function checkSlot(slot, mustExist = false) {
+    if (!keychain.checkAccess) return { ok: false, error: '无法检查钥匙串权限，已停止切换' };
+    const access = keychain.checkAccess(ACTIVE_SERVICE, slot);
+    if (access.ok || (!mustExist && access.missing)) return { ok: true };
+    return { ok: false, error: '无法确认 Antigravity 钥匙串权限，已停止切换。请通过 Google 重新登录' };
   }
 
-  function backupCurrentBeforeAction() {
-    if (switching) return { ok: false, error: '正在切换账号，请稍候' };
-    const state = loadState();
-    const activeCred = readActiveCredential({ allowInteraction: true });
+  // Only touch a second slot if it belongs to the same session. Keep rollback data
+  // in memory and clear it even when the index or session flag cannot be updated.
+  function commitSession(state, activeCred, target = null, targetBuffer = null) {
+    const unified = Boolean(target?.unified);
+    const dest = target && (unified ? ACTIVE_ACCOUNT_UNIFIED : ACTIVE_ACCOUNT_LEGACY);
+    const oldFlag = hasUnifiedFlag(home);
+    const snapshots = new Map();
+    const changed = [];
+    let flagChanged = false;
     try {
-      if (activeCred.unavailable) {
-        return { ok: false, error: activeCred.error || '无法读取当前登录凭据' };
+      for (const slot of [ACTIVE_ACCOUNT_LEGACY, ACTIVE_ACCOUNT_UNIFIED]) {
+        const current = keychain.read(ACTIVE_SERVICE, slot, { allowInteraction: false });
+        if (current.unavailable || (current.exists && !current.buffer)) {
+          return { ok: false, error: '退出后无法核实登录项，已停止操作' };
+        }
+        if (current.buffer) snapshots.set(slot, current.buffer);
+        if ((current.buffer && !current.buffer.equals(activeCred.buffer || Buffer.alloc(0))) ||
+            (activeCred.slot === slot && !current.buffer)) {
+          return { ok: false, error: '登录状态发生变化或两个登录项不一致，已保留原登录项' };
+        }
       }
-      if (!activeCred.exists) {
-        return { ok: true, skipped: true };
+      if (dest) {
+        const write = keychain.write(ACTIVE_SERVICE, dest, targetBuffer);
+        if (!write.ok) return { ok: false, error: write.error || '写入失败，应用保持退出' };
+        changed.push(dest);
+        const access = checkSlot(dest, true);
+        if (!access.ok) throw new Error(access.error);
+        const readback = keychain.read(ACTIVE_SERVICE, dest, { allowInteraction: false });
+        try {
+          if (!readback.buffer?.equals(targetBuffer)) throw new Error('切换后凭据核对失败');
+        } finally {
+          zeroBuffer(readback.buffer);
+        }
       }
-      return saveActiveRecord(state, activeCred, { createIfMissing: true });
+      setUnifiedFlag(home, unified);
+      flagChanged = true;
+      for (const slot of snapshots.keys()) {
+        if (slot === dest) continue;
+        const removed = keychain.remove(ACTIVE_SERVICE, slot);
+        if (!removed.ok) throw new Error('旧登录项清理失败');
+        changed.push(slot);
+      }
+      state.activeId = target?.id || '';
+      if (target) target.lastUsedAt = now();
+      saveState(state);
+      return { ok: true };
+    } catch (err) {
+      let restored = true;
+      for (const slot of changed.reverse()) {
+        try {
+          const original = snapshots.get(slot);
+          const result = original ? keychain.write(ACTIVE_SERVICE, slot, original)
+            : keychain.remove(ACTIVE_SERVICE, slot);
+          if (!result.ok) restored = false;
+        } catch {
+          restored = false;
+        }
+      }
+      try {
+        if (flagChanged) setUnifiedFlag(home, oldFlag);
+      } catch {
+        restored = false;
+      }
+      return { ok: false, error: err.message + (restored ? '。已保留或恢复原登录项' : '。回滚未完成，请手动检查登录状态') };
     } finally {
-      zeroBuffer(activeCred.buffer);
+      for (const buffer of snapshots.values()) zeroBuffer(buffer);
     }
   }
 
-  async function switchTo({ id, relaunch = true, skipBackup = false } = {}) {
+  async function switchTo({ id, relaunch = true, onReady } = {}) {
     if (switching) return { ok: false, error: '正在切换账号，请稍候' };
     const cleanId = typeof id === 'string' ? id.trim() : '';
     if (!cleanId) return { ok: false, error: '缺少目标账号 ID' };
@@ -850,7 +918,6 @@ export function createAccountManager({
     switching = true;
     let activeCred = null;
     let targetBuffer = null;
-    let destBackup = null;
     try {
       const state = loadState();
       const target = state.accounts.find((a) => a.id === cleanId);
@@ -866,27 +933,39 @@ export function createAccountManager({
       targetBuffer = vaultRead.buffer;
       const targetMeta = extractCredentialMeta(targetBuffer);
 
-      // Step A: Protect current active login (refresh existing backup or auto-save unsaved account)
-      if (!skipBackup) {
-        activeCred = readActiveCredential({ allowInteraction: true });
-        if (activeCred.unavailable) {
-          return {
-            ok: false,
-            error: `无法读取当前凭据（${activeCred.error}），已中止切换以保护当前登录`,
-          };
-        }
-        if (activeCred.exists && activeCred.buffer) {
-          const backupRes = saveActiveRecord(state, activeCred, { createIfMissing: true });
-          if (!backupRes.ok) {
-            return {
-              ok: false,
-              error: `备份当前账号失败（${backupRes.error}），已中止切换以保护当前登录`,
-            };
-          }
-        }
+      if (!targetMeta.refreshHash || (target.refreshHash && targetMeta.refreshHash !== target.refreshHash) ||
+          (target.email && targetMeta.email && target.email !== targetMeta.email)) {
+        return { ok: false, error: '目标账号凭据不完整或与存档不符，请通过 Google 重新登录' };
+      }
+      const targetUnified = Boolean(targetMeta.unified || target.unified);
+      const targetSlot = targetUnified ? ACTIVE_ACCOUNT_UNIFIED : ACTIVE_ACCOUNT_LEGACY;
+      const access = checkSlot(targetSlot);
+      if (!access.ok) return access;
+
+      // Protect an unsaved current login, never overwrite an existing backup.
+      activeCred = readActiveCredential({ allowInteraction: true });
+      if (activeCred.unavailable) {
+        return {
+          ok: false,
+          error: `无法读取当前凭据（${activeCred.error}），已中止切换以保护当前登录`,
+        };
+      }
+      if (!activeCred.exists || !activeCred.meta?.refreshHash) {
+        return { ok: false, error: '未检测到可用的登录凭据，请先完成 Google 登录' };
+      }
+      if (findMatchingAccount(state, activeCred.meta)?.id === target.id) {
+        return { ok: false, error: '当前已是此账号。如需恢复登录，请完成 Google 登录' };
+      }
+      const backupRes = saveActiveRecord(state, activeCred, { automatic: true });
+      if (!backupRes.ok) {
+        return {
+          ok: false,
+          error: `备份当前账号失败（${backupRes.error}），已中止切换以保护当前登录`,
+        };
       }
 
       // Step B: Quit Antigravity BEFORE mutating active Keychain slots
+      if (onReady) await onReady();
       const quitRes = await quitAntigravity();
       if (!quitRes?.ok) {
         return {
@@ -895,60 +974,14 @@ export function createAccountManager({
         };
       }
 
-      // Step C: Snapshot destination slot & write target slot atomically with rollback
-      const targetUnified = Boolean(targetMeta.unified || target.unified);
-      const targetSlot = targetUnified ? ACTIVE_ACCOUNT_UNIFIED : ACTIVE_ACCOUNT_LEGACY;
-      const oldSlot = targetUnified ? ACTIVE_ACCOUNT_LEGACY : ACTIVE_ACCOUNT_UNIFIED;
-      const oldFlag = hasUnifiedFlag(home);
-
-      const priorDest = keychain.read(ACTIVE_SERVICE, targetSlot, { allowInteraction: true });
-      if (priorDest.unavailable) {
-        if (relaunch) launchAntigravity();
-        return { ok: false, error: priorDest.error || '无法备份目标槽位，已中止切换' };
-      }
-      destBackup = priorDest.exists ? priorDest.buffer : null;
-
-      const writeRes = keychain.write(ACTIVE_SERVICE, targetSlot, targetBuffer);
-      if (!writeRes.ok) {
-        if (relaunch) launchAntigravity();
-        return { ok: false, error: writeRes.error || '写入目标账号凭据失败' };
-      }
-
-      try {
-        setUnifiedFlag(home, targetUnified);
-      } catch (err) {
-        // Rollback destination slot and flag
-        try {
-          if (destBackup) keychain.write(ACTIVE_SERVICE, targetSlot, destBackup);
-          else keychain.remove(ACTIVE_SERVICE, targetSlot);
-        } catch {
-          // ignore rollback secondary error
-        }
-        try {
-          setUnifiedFlag(home, oldFlag);
-        } catch {
-          // ignore
-        }
-        if (relaunch) launchAntigravity();
-        return { ok: false, error: `更新会话标记失败（${err.message}），已尝试回滚原凭据` };
-      }
-
-      keychain.remove(ACTIVE_SERVICE, oldSlot);
+      target.unified = targetUnified;
+      const commit = commitSession(state, activeCred, target, targetBuffer);
+      if (!commit.ok) return commit;
       clearStandaloneOAuthFiles(home);
 
-      // Step D: Update metadata
-      const ts = now();
-      state.activeId = target.id;
-      target.unified = targetUnified;
-      if (targetMeta.email) target.email = targetMeta.email;
-      target.credHash = targetMeta.credHash || target.credHash;
-      target.refreshHash = targetMeta.refreshHash || target.refreshHash;
-      target.lastUsedAt = ts;
-      saveState(state);
-
-      // Step E: Relaunch Antigravity
-      if (relaunch) {
-        launchAntigravity();
+      // Relaunch only after the session has been committed.
+      if (relaunch && launchAntigravity()?.ok === false) {
+        return { ok: false, error: '登录状态已更新，但启动失败，请手动打开 Antigravity' };
       }
 
       return {
@@ -958,12 +991,11 @@ export function createAccountManager({
     } finally {
       zeroBuffer(activeCred?.buffer);
       zeroBuffer(targetBuffer);
-      zeroBuffer(destBackup);
       switching = false;
     }
   }
 
-  async function addNewAccount({ relaunch = true, skipBackup = false } = {}) {
+  async function addNewAccount({ relaunch = true, onReady } = {}) {
     if (switching) return { ok: false, error: '正在切换账号，请稍候' };
     switching = true;
     let activeCred = null;
@@ -971,26 +1003,25 @@ export function createAccountManager({
       const state = loadState();
 
       // Step A: Mandatory backup before clearing active login
-      if (!skipBackup) {
-        activeCred = readActiveCredential({ allowInteraction: true });
-        if (activeCred.unavailable) {
+      activeCred = readActiveCredential({ allowInteraction: true });
+      if (activeCred.unavailable) {
+        return {
+          ok: false,
+          error: `无法读取当前凭据（${activeCred.error}），已取消添加新账号以保护当前登录`,
+        };
+      }
+      if (activeCred.exists && activeCred.buffer) {
+        const backupRes = saveActiveRecord(state, activeCred, { automatic: true });
+        if (!backupRes.ok) {
           return {
             ok: false,
-            error: `无法读取当前凭据（${activeCred.error}），已取消添加新账号以保护当前登录`,
+            error: `备份当前账号失败（${backupRes.error}），已取消添加新账号以保护当前登录`,
           };
-        }
-        if (activeCred.exists && activeCred.buffer) {
-          const backupRes = saveActiveRecord(state, activeCred, { createIfMissing: true });
-          if (!backupRes.ok) {
-            return {
-              ok: false,
-              error: `备份当前账号失败（${backupRes.error}），已取消添加新账号以保护当前登录`,
-            };
-          }
         }
       }
 
       // Step B: Quit Antigravity BEFORE clearing Keychain slots
+      if (onReady) await onReady();
       const quitRes = await quitAntigravity();
       if (!quitRes?.ok) {
         return {
@@ -999,26 +1030,13 @@ export function createAccountManager({
         };
       }
 
-      // Step C: Clear both active slots, unified flag, and standalone oauth cache
-      const rmLegacy = keychain.remove(ACTIVE_SERVICE, ACTIVE_ACCOUNT_LEGACY);
-      const rmUnified = keychain.remove(ACTIVE_SERVICE, ACTIVE_ACCOUNT_UNIFIED);
-      if (!rmLegacy.ok || !rmUnified.ok) {
-        if (relaunch) launchAntigravity();
-        return {
-          ok: false,
-          error: rmLegacy.error || rmUnified.error || '清空活跃凭据槽位失败',
-        };
-      }
-      setUnifiedFlag(home, false);
+      const commit = commitSession(state, activeCred);
+      if (!commit.ok) return commit;
       clearStandaloneOAuthFiles(home);
 
-      // Step D: Clear activeId pointer
-      state.activeId = '';
-      saveState(state);
-
-      // Step E: Relaunch Antigravity to official sign-in page
-      if (relaunch) {
-        launchAntigravity();
+      // Launch the official sign-in page.
+      if (relaunch && launchAntigravity()?.ok === false) {
+        return { ok: false, error: '登录状态已更新，但启动失败，请手动打开 Antigravity' };
       }
 
       return { ok: true };
@@ -1036,8 +1054,6 @@ export function createAccountManager({
     saveCurrent,
     renameAccount,
     removeAccount,
-    validateSwitchTarget,
-    backupCurrentBeforeAction,
     switchTo,
     addNewAccount,
   };

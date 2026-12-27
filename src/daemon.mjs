@@ -1124,6 +1124,7 @@ export function startMediaServer(port = 9223) {
       try {
         const allowInteraction = parsedUrl.searchParams.get('interactive') === '1';
         const result = accountManager.getStatus({ allowInteraction });
+        result.lastActionError = lastAccountError;
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
         res.end(JSON.stringify(result));
       } catch (err) {
@@ -1172,76 +1173,35 @@ export function startMediaServer(port = 9223) {
       return;
     }
 
-    if (urlPath === '/accounts/switch' && req.method === 'POST') {
+    if (['/accounts/switch', '/accounts/add-new'].includes(urlPath) && req.method === 'POST') {
+      const respond = (code, result) => {
+        res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify(result));
+      };
       try {
-        if (accountManager.isSwitching()) {
-          res.writeHead(409, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
-          res.end(JSON.stringify({ ok: false, error: '正在切换账号，请稍候' }));
-          return;
-        }
         const body = await readJsonBody(req);
-        const id = typeof body?.id === 'string' ? body.id.trim() : '';
-        const check = accountManager.validateSwitchTarget(id);
-        if (!check.ok) {
-          res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
-          res.end(JSON.stringify(check));
-          return;
-        }
-        const backupRes = accountManager.backupCurrentBeforeAction();
-        if (!backupRes.ok) {
-          res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
-          res.end(JSON.stringify(backupRes));
-          return;
-        }
-        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
-        res.end(JSON.stringify({ ok: true, switching: true, id }));
-        setTimeout(() => {
-          accountManager.switchTo({ id, relaunch: true, skipBackup: true }).then((result) => {
-            if (!result.ok) {
-              console.error('[agy-zh] 切换账号失败:', result.error);
-            } else {
-              console.log(`[agy-zh] 已切换账号至 ${result.switchedTo?.alias || result.switchedTo?.email || id}`);
-            }
-          }).catch((err) => {
-            console.error('[agy-zh] 切换账号异常:', err);
-          });
-        }, 150);
-      } catch (err) {
-        res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
-        res.end(JSON.stringify({ ok: false, error: err.message }));
-      }
-      return;
-    }
-
-    if (urlPath === '/accounts/add-new' && req.method === 'POST') {
-      try {
         if (accountManager.isSwitching()) {
-          res.writeHead(409, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
-          res.end(JSON.stringify({ ok: false, error: '正在切换账号，请稍候' }));
+          respond(409, { ok: false, error: '正在切换账号，请稍候' });
           return;
         }
-        const backupRes = accountManager.backupCurrentBeforeAction();
-        if (!backupRes.ok) {
-          res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
-          res.end(JSON.stringify(backupRes));
-          return;
+        lastAccountError = '';
+        // The manager holds its lock from preflight through quit and relaunch.
+        const onReady = async () => {
+          if (res.destroyed) throw new Error('操作已取消');
+          respond(202, { ok: true, switching: true });
+          await sleep(150);
+        };
+        const result = urlPath === '/accounts/switch'
+          ? await accountManager.switchTo({ id: body?.id, onReady })
+          : await accountManager.addNewAccount({ onReady });
+        if (!res.headersSent) respond(result.ok ? 200 : 400, result);
+        else if (!result.ok) {
+          lastAccountError = result.error;
+          console.error('[agy-zh] 账号操作已中止:', result.error);
         }
-        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
-        res.end(JSON.stringify({ ok: true, switching: true }));
-        setTimeout(() => {
-          accountManager.addNewAccount({ relaunch: true, skipBackup: true }).then((result) => {
-            if (!result.ok) {
-              console.error('[agy-zh] 添加新账号重置登录态失败:', result.error);
-            } else {
-              console.log('[agy-zh] 已备份当前账号并重启 Antigravity 至登录页');
-            }
-          }).catch((err) => {
-            console.error('[agy-zh] 添加新账号异常:', err);
-          });
-        }, 150);
       } catch (err) {
-        res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
-        res.end(JSON.stringify({ ok: false, error: err.message }));
+        if (!res.headersSent) respond(400, { ok: false, error: err.message });
+        else lastAccountError = '账号操作异常中止，请检查登录状态';
       }
       return;
     }
@@ -1608,9 +1568,32 @@ function findMainAntigravityProcess() {
   return null;
 }
 
+export function hasPendingAccountQuery(pid, rows) {
+  const servers = new Set();
+  const clients = [];
+  for (const line of rows.split('\n')) {
+    const match = line.trim().match(/^(\d+)\s+(\d+)\s+(.+)$/);
+    if (!match) continue;
+    const [, child, parent, command] = match;
+    if (Number(parent) === pid && command === '/Applications/Antigravity.app/Contents/Resources/bin/language_server') {
+      servers.add(child);
+    }
+    if (command === '/usr/bin/security') clients.push(parent);
+  }
+  return clients.some(parent => Number(parent) === pid || servers.has(parent));
+}
+
+function canRestartForAccounts(pid) {
+  const result = spawnSync('ps', ['-ax', '-o', 'pid=,ppid=,comm='], { encoding: 'utf8' });
+  return result.status === 0 && !hasPendingAccountQuery(pid, result.stdout);
+}
+
 export async function quitAntigravity({ timeoutMs = 10000 } = {}) {
   const initial = findMainAntigravityProcess();
   if (!initial) return { ok: true, alreadyStopped: true };
+  if (!canRestartForAccounts(initial.pid)) {
+    return { ok: false, error: '无法确认钥匙串请求已结束，请先处理系统提示，已取消重启' };
+  }
 
   try {
     spawnSync('osascript', ['-e', 'tell application "Antigravity" to quit'], {
@@ -1658,6 +1641,7 @@ export function launchAntigravity(cdpPort = 9222) {
   return { ok: true, port };
 }
 
+let lastAccountError = '';
 export const accountManager = createAccountManager({
   lifecycle: {
     quitAntigravity,
@@ -1665,10 +1649,16 @@ export const accountManager = createAccountManager({
   },
 });
 
+let blockedRelaunchPid = null;
 async function tryAutoRelaunchWithCdp(cdpPort) {
   const proc = findMainAntigravityProcess();
   if (!proc || proc.hasCdp) return false;
-  if (proc.etimeSec > 20) return false;
+  if (proc.etimeSec > 20 || blockedRelaunchPid === proc.pid) return false;
+  if (!canRestartForAccounts(proc.pid)) {
+    blockedRelaunchPid = proc.pid;
+    console.warn('[agy-zh] 钥匙串查询可能尚未结束，跳过本次自动重启');
+    return false;
+  }
 
   console.log(
     `[agy-zh] 检测到刚启动的无调试端口 Antigravity (PID ${proc.pid}, ${proc.etimeSec}s)，正在优雅重拉起以启用插件...`

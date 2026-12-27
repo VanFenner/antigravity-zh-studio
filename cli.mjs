@@ -236,6 +236,7 @@ function cmdCheck() {
     path.join(ROOT_DIR, 'src', 'cdp.mjs'),
     path.join(ROOT_DIR, 'src', 'accounts.mjs'),
     path.join(ROOT_DIR, 'src', 'daemon.mjs'),
+    path.join(ROOT_DIR, 'src', 'account-access.mjs'),
     path.join(ROOT_DIR, 'src', 'injector.js'),
   ];
   for (const file of filesToSyntaxCheck) {
@@ -262,13 +263,13 @@ async function cmdAccount(sub, rest) {
     console.log('=== Antigravity 多账号状态 ===');
     if (status.active.unavailable) {
       console.log(`当前登录: 无法读取 (${status.active.error})`);
-    } else if (!status.active.exists) {
-      console.log('当前登录: 未检测到活跃登录');
+    } else if (status.active.needsLogin) {
+      console.log('请先在 Antigravity 完成 Google 登录');
     } else {
       const label = status.active.matchedAlias
         ? `${status.active.matchedAlias} (已存档)`
         : '未存档';
-      console.log(`当前登录: ${status.active.email || status.active.slot} · ${label}`);
+      console.log(`本地凭据: ${status.active.email || status.active.slot} · ${label}`);
     }
     if (status.accounts.length === 0) {
       console.log('已保存账号: 无（可运行 node cli.mjs account save 主号）');

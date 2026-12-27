@@ -4,7 +4,7 @@
  */
 (function initAntigravityZhPlugin(payload) {
   const GLOBAL_KEY = '__AGY_ZH_PLUGIN__';
-  const VERSION = 25;
+  const VERSION = 26;
   const SKIP_TAGS = new Set([
     'SCRIPT',
     'STYLE',
@@ -246,7 +246,7 @@
           if (res.ok && json?.ok) {
             this.accountsData = json;
             this.accountsLastFetch = Date.now();
-            this.accountError = '';
+            this.accountError = json.lastActionError || '';
           } else {
             this.accountError = json?.error || `读取账号状态失败 (HTTP ${res.status})`;
           }
@@ -281,7 +281,10 @@
             textOverflow: 'ellipsis',
             whiteSpace: 'nowrap',
           });
-          if (active?.matchedAlias) {
+          if (active?.needsLogin || this.googleLoginVisible()) {
+            dot.style.background = '#f59e0b';
+            label.textContent = '请先登录';
+          } else if (active?.matchedAlias) {
             dot.style.background = '#22c55e';
             label.textContent = active.matchedAlias;
           } else if (active?.exists) {
@@ -312,7 +315,7 @@
             curTag.textContent = '';
             curTag.style.display = 'none';
           } else if (active?.needsAuth) {
-            curTitle.textContent = '首次需授权钥匙串：点「↻ 刷新」或「保存/更新当前」';
+            curTitle.textContent = '钥匙串暂不可用，请确认登录后手动刷新';
             curTag.textContent = '待授权';
             curTag.style.display = 'inline-block';
             curTag.style.background = 'rgba(245, 158, 11, 0.22)';
@@ -323,14 +326,14 @@
             curTag.style.display = 'inline-block';
             curTag.style.background = 'rgba(239, 68, 68, 0.22)';
             curTag.style.color = '#fca5a5';
-          } else if (!active?.exists) {
-            curTitle.textContent = '未检测到活跃登录';
+          } else if (!active?.exists || active.needsLogin || this.googleLoginVisible()) {
+            curTitle.textContent = '请先完成 Google 登录';
             curTag.textContent = '未登录';
             curTag.style.display = 'inline-block';
             curTag.style.background = 'rgba(148, 163, 184, 0.2)';
             curTag.style.color = '#cbd5e1';
           } else {
-            curTitle.textContent = active.email || `已登录 (${active.slot || 'keychain'})`;
+            curTitle.textContent = active.email || `本机凭据 (${active.slot || 'keychain'})`;
             curTag.style.display = 'inline-block';
             if (active.matchedId) {
               curTag.textContent = `已存档: ${active.matchedAlias || '未命名'}`;
@@ -589,6 +592,12 @@
                   ? { background: 'rgba(59, 130, 246, 0.85)', borderColor: '#60a5fa', color: '#fff' }
                   : { background: 'rgba(59, 130, 246, 0.24)', borderColor: 'rgba(96, 165, 250, 0.45)', color: '#dbeafe' },
                 async () => {
+                  if (this.busyAction) return;
+                  if (active?.needsLogin || this.googleLoginVisible()) {
+                    this.accountError = '请先完成 Google 登录，再刷新账号状态';
+                    this.renderAccountsUI();
+                    return;
+                  }
                   if (!confirmingSwitch) {
                     this.setConfirmAction(switchKey);
                     this.renderAccountsUI();
@@ -596,7 +605,8 @@
                   }
                   this.setConfirmAction(null);
                   this.accountError = '';
-                  this.accountNotice = `正在备份当前账号并重启切换到「${item.alias || item.email}」...`;
+                  this.busyAction = true;
+                  this.accountNotice = `正在检查登录状态，准备切换到「${item.alias || item.email}」...`;
                   this.renderAccountsUI();
                   try {
                     const res = await this.apiPost('/accounts/switch', { id: item.id });
@@ -609,6 +619,8 @@
                     this.accountNotice = '';
                     this.accountError = `切换失败：${err.message}`;
                     this.renderAccountsUI();
+                  } finally {
+                    this.busyAction = false;
                   }
                 }
               )
@@ -879,7 +891,18 @@
         }).catch(() => {});
       },
 
+      googleLoginVisible() {
+        const login = /^(?:(?:sign in|log in|continue|sign up) with google|(?:sign in|log in) to antigravity|continue to sign in|继续登录|(?:使用|通过|用)\s*Google\s*(?:账号|帐号|账户)?\s*(?:登录|继续)|登录 Antigravity)$/i;
+        return Array.from(document.querySelectorAll('button, a, [role="button"]')).some(el =>
+          login.test((el.innerText || el.getAttribute('aria-label') || '').trim()) &&
+          el.getClientRects().length > 0);
+      },
+
       async apiPost(endpoint, body = {}) {
+        if (['/accounts/switch', '/accounts/save-current', '/accounts/add-new'].includes(endpoint) &&
+            this.googleLoginVisible()) {
+          return { ok: false, error: '请先在 Antigravity 完成 Google 登录，再保存或切换账号。原备份已保留。' };
+        }
         const res = await fetch(`${this.apiBase}${endpoint}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -3497,6 +3520,7 @@
             }
           });
           const btnAddNew = makeActionBtn('agy-acc-add-new', '+ 登录新号', async () => {
+            if (this.busyAction) return;
             if (this.confirmActionKey !== 'add-new') {
               this.setConfirmAction('add-new');
               this.renderAccountsUI();
@@ -3504,7 +3528,8 @@
             }
             this.setConfirmAction(null);
             this.accountError = '';
-            this.accountNotice = '正在备份当前账号并重启至登录页...';
+            this.busyAction = true;
+            this.accountNotice = '正在检查当前账号，准备打开登录页...';
             this.renderAccountsUI();
             try {
               const res = await this.apiPost('/accounts/add-new', {});
@@ -3517,6 +3542,8 @@
               this.accountNotice = '';
               this.accountError = `操作失败：${err.message}`;
               this.renderAccountsUI();
+            } finally {
+              this.busyAction = false;
             }
           });
           Object.assign(btnAddNew.style, {
@@ -3592,7 +3619,7 @@
 
           const accHint = document.createElement('div');
           accHint.textContent =
-            '切换账号前会自动备份当前凭据，并重启 Antigravity 生效（凭据仅存 macOS 钥匙串）。';
+            '如提示登录，请先完成 Google 登录。切换只自动保存未存档账号，已有备份需手动更新。';
           Object.assign(accHint.style, {
             fontSize: '10px',
             color: '#94a3b8',
