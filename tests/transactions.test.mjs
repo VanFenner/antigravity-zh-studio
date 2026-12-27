@@ -193,3 +193,21 @@ test('switch and logout reconcile late Keychain successes after a timeout', asyn
   assert.equal((await mgr.addNewAccount()).ok,false);
   assert.deepEqual(store.get(active),credential('bob'));
 });
+
+test('saved list survives reopening without querying Keychain or asserting live login', t => {
+  const {manager,keychain,alice} = fixture(t);
+  let reads = 0;
+  keychain.read = () => { reads++; return { unavailable:true, needsAuth:true }; };
+  for (let i=0; i<2; i++) {
+    const panel = manager().getSavedStatus();
+    assert.equal(panel.active.savedOnly,true);
+    assert.equal(panel.active.needsAuth,false);
+    assert.equal(panel.active.needsLogin,false);
+    assert.equal(panel.lastUsed.id,alice);
+    assert.equal(panel.accounts[0].isActive,false);
+    assert.ok(!JSON.stringify(panel).includes('refreshHash'));
+  }
+  assert.equal(reads,0);
+  assert.equal(manager().getStatus({allowInteraction:true}).active.needsAuth,true);
+  assert.equal(reads,1);
+});

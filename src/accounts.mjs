@@ -877,6 +877,16 @@ export function createAccountManager({
     };
   }
 
+  // A saved account is a historical selection, not proof of a current Google session.
+  function getSavedStatus() {
+    const state = loadState();
+    const status = snapshotStatus(state, null);
+    status.active.savedOnly = true;
+    status.active.needsLogin = false;
+    status.lastUsed = status.accounts.find(a => a.id === state.activeId) || null;
+    return status;
+  }
+
   function getStatus({ allowInteraction = false } = {}) {
     const state = loadState();
     const activeCred = readActiveCredential({ allowInteraction });
@@ -919,7 +929,7 @@ export function createAccountManager({
 
     target.alias = cleanAlias;
     saveState(state);
-    return getStatus();
+    return getSavedStatus();
   }
 
   function removeAccount({ id } = {}) {
@@ -1159,6 +1169,7 @@ export function createAccountManager({
     isSwitching: () => switching,
     readActiveCredential,
     getStatus,
+    getSavedStatus,
     isBusy,
     saveCurrent: args => mutate(saveCurrent, args),
     renameAccount: args => mutate(renameAccount, args),

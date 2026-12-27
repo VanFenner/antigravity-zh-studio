@@ -1025,7 +1025,9 @@ export function startMediaServer(port = 9223, session = createSession()) {
     if (urlPath === '/accounts' && req.method === 'GET') {
       try {
         const allowInteraction = parsedUrl.searchParams.get('interactive') === '1';
-        const result = await runAccountJob('getStatus', { allowInteraction });
+        const result = allowInteraction
+          ? await runAccountJob('getStatus', { allowInteraction: true })
+          : accountManager.getSavedStatus();
         result.lastActionError = lastAccountError;
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
         res.end(JSON.stringify(result));

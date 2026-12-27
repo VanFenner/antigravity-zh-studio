@@ -4,7 +4,7 @@
  */
 (function initAntigravityZhPlugin(payload) {
   const GLOBAL_KEY = '__AGY_ZH_PLUGIN__';
-  const VERSION = 28;
+  const VERSION = 29;
   const SKIP_TAGS = new Set([
     'SCRIPT',
     'STYLE',
@@ -335,6 +335,9 @@
           if (active?.needsLogin || this.googleLoginVisible()) {
             dot.style.background = '#f59e0b';
             label.textContent = '请先登录';
+          } else if (active?.savedOnly) {
+            dot.style.background = '#94a3b8';
+            label.textContent = data.lastUsed ? '上次 · ' + data.lastUsed.alias : '账号管理';
           } else if (active?.matchedAlias) {
             dot.style.background = '#22c55e';
             label.textContent = active.matchedAlias;
@@ -362,11 +365,17 @@
         const curTag = document.getElementById('agy-acc-cur-tag');
         if (curTitle && curTag) {
           if (!data) {
-            curTitle.textContent = this.accountsFetching ? '正在读取钥匙串状态...' : '等待守护进程响应...';
+            curTitle.textContent = this.accountsFetching ? '正在读取账号信息...' : '等待守护进程响应...';
             curTag.textContent = '';
             curTag.style.display = 'none';
+          } else if (active?.savedOnly && !this.googleLoginVisible()) {
+            curTitle.textContent = data.lastUsed?.email || data.lastUsed?.alias || '尚未记录最近使用的账号';
+            curTag.textContent = data.lastUsed ? '上次使用' : '未核验';
+            curTag.style.display = 'inline-block';
+            curTag.style.background = 'rgba(148, 163, 184, 0.2)';
+            curTag.style.color = '#cbd5e1';
           } else if (active?.needsAuth) {
-            curTitle.textContent = '钥匙串暂不可用，请确认登录后手动刷新';
+            curTitle.textContent = '本次未能核验登录，已保存账号仍保留';
             curTag.textContent = '待授权';
             curTag.style.display = 'inline-block';
             curTag.style.background = 'rgba(245, 158, 11, 0.22)';
@@ -645,7 +654,7 @@
                 async () => {
                   if (this.busyAction) return;
                   if (active?.needsLogin || this.googleLoginVisible()) {
-                    this.accountError = '请先完成 Google 登录，再刷新账号状态';
+                    this.accountError = '请先完成 Google 登录，再核验当前登录';
                     this.renderAccountsUI();
                     return;
                   }
@@ -686,7 +695,7 @@
             })
           );
 
-          if (!item.isActive) {
+          if (!item.isActive && item.id !== data.lastUsed?.id) {
             const delKey = `del:${item.id}`;
             const confirmingDel = this.confirmActionKey === delKey;
             actions.appendChild(
@@ -3487,7 +3496,7 @@
             gap: '6px',
           });
           const curLabel = document.createElement('span');
-          curLabel.textContent = '当前登录';
+          curLabel.textContent = '账号信息';
           Object.assign(curLabel.style, { fontSize: '10px', color: '#94a3b8', fontWeight: '600' });
           const curTag = document.createElement('span');
           curTag.id = 'agy-acc-cur-tag';
@@ -3549,6 +3558,7 @@
               });
               if (res?.ok) {
                 this.accountsData = res;
+                this.accountsLastFetch = Date.now();
                 aliasInput.value = '';
                 this.accountNotice = `已存档「${res.savedAccount?.alias || res.savedAccount?.email || '当前账号'}」`;
               } else {
@@ -3630,7 +3640,8 @@
           Object.assign(savedLbl.style, { fontSize: '10px', fontWeight: '600', color: '#94a3b8' });
           const refreshAccBtn = document.createElement('button');
           refreshAccBtn.type = 'button';
-          refreshAccBtn.textContent = '↻ 刷新';
+          refreshAccBtn.textContent = '核验当前登录';
+          refreshAccBtn.title = '读取钥匙串，系统可能要求授权';
           Object.assign(refreshAccBtn.style, {
             padding: '1px 6px',
             fontSize: '10px',
@@ -3664,7 +3675,7 @@
 
           const accHint = document.createElement('div');
           accHint.textContent =
-            '如提示登录，请先完成 Google 登录。切换只自动保存未存档账号，已有备份需手动更新。';
+            '打开面板只显示本地记录。核验当前登录、保存或切换时，系统可能要求授权。如遇登录页，请先完成 Google 登录。';
           Object.assign(accHint.style, {
             fontSize: '10px',
             color: '#94a3b8',
